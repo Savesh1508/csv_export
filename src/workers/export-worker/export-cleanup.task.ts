@@ -1,5 +1,6 @@
 import {
   type BeforeApplicationShutdown,
+  Inject,
   Injectable,
   Logger,
   type OnApplicationBootstrap,
@@ -7,15 +8,17 @@ import {
 import { ConfigService } from '@nestjs/config';
 import type { ExportCleanupConfig } from '../../config/configuration.js';
 import {
-  LocalExportFiles,
+  EXPORT_STORAGE,
+  type ExportStorage,
   type StoredExportFile,
-} from '../../infrastructure/storage/local-export-files.js';
+} from '../../infrastructure/storage/export-storage.js';
 import { ExportStatus } from '../../modules/exports/export-status.enum.js';
 import {
   type ExpiredExportCursor,
   type ExpiredFileRemoval,
   ExportsRepository,
 } from '../../modules/exports/exports.repository.js';
+import { classifyExportFailure } from './export-failure.classifier.js';
 
 /** Leftover files are looked for at most this often (a directory scan). */
 export const ORPHAN_SWEEP_INTERVAL_MS = 15 * 60_000;
@@ -32,8 +35,8 @@ const ORPHAN_FINAL_FILE_STATUSES: readonly ExportStatus[] = [
 /**
  * Exports whose leftover temporary file may be deleted: any state except
  * Processing, the only state in which a worker writes one. A Processing
- * export's temporary file (possibly of a crashed worker) is left for stuck
- * export recovery (Phase 12).
+ * export's temporary file (possibly of a crashed worker) is left alone: there
+ * is no stuck-export recovery yet.
  */
 const ORPHAN_TEMPORARY_FILE_STATUSES: readonly ExportStatus[] = [
   ExportStatus.Pending,
@@ -41,6 +44,12 @@ const ORPHAN_TEMPORARY_FILE_STATUSES: readonly ExportStatus[] = [
   ExportStatus.Failed,
   ExportStatus.Expired,
 ];
+
+/**
+ * Exports whose permanent delete failure has been reported at most this
+ * many at once (the set is cleared when full; they are then reported again).
+ */
+const MAX_REPORTED_PERMANENT_FAILURES = 10_000;
 
 /** Counters of one cleanup run (also logged). */
 export interface CleanupRunSummary {
@@ -87,7 +96,7 @@ function describe(error: unknown): string {
 }
 
 /**
- * Expiration cleanup (Phase 09). Every EXPORT_CLEANUP_INTERVAL_MS:
+ * Expiration cleanup. Every EXPORT_CLEANUP_INTERVAL_MS:
  *
  * 1. Expire: Completed exports with `expires_at <= now()` are read in
  *    (expires_at, id) keyset batches of EXPORT_CLEANUP_BATCH_SIZE ids. Each
@@ -121,11 +130,16 @@ export class ExportCleanupTask
   private running: Promise<unknown> | null = null;
   private stopped = false;
   private lastSweepAt: number | null = null;
+  /**
+   * Exports whose file deletion failed permanently and has been logged as
+   * an error; later failures of the same export are logged at debug level.
+   */
+  private readonly reportedPermanentFailures = new Set<string>();
 
   constructor(
     configService: ConfigService,
     private readonly exportsRepository: ExportsRepository,
-    private readonly files: LocalExportFiles,
+    @Inject(EXPORT_STORAGE) private readonly files: ExportStorage,
   ) {
     this.config =
       configService.getOrThrow<ExportCleanupConfig>('exportCleanup');
@@ -223,14 +237,55 @@ export class ExportCleanupTask
       return 'missing';
     }
     try {
-      return await this.files.delete(fileKey);
+      const removal = await this.files.delete(fileKey);
+      this.reportedPermanentFailures.delete(exportId);
+      return removal;
     } catch (error) {
-      this.logger.warn(
-        `Export ${exportId}: could not delete its expired file, it stays ` +
-          `Completed until a later run deletes it: ${describe(error)}`,
+      this.reportDeleteFailure(
+        exportId,
+        'its expired file (it stays Completed, and is no longer downloadable)',
+        error,
       );
       return 'failed';
     }
+  }
+
+  /**
+   * Logs a failed deletion. Every run tries again, so the deletion succeeds
+   * as soon as the cause is gone (deletion is safe to repeat):
+   * - transient (e.g. S3 throttling, a timeout, a busy file): a warning.
+   * - permanent or unclassified (e.g. S3 AccessDenied): retrying alone does
+   *   not fix it, an operator has to. Logged once per export as an error,
+   *   then at debug level, so a lasting problem does not flood the log; the
+   *   run summary still counts the failure every run.
+   */
+  private reportDeleteFailure(
+    exportId: string,
+    what: string,
+    error: unknown,
+  ): void {
+    const { category, reason } = classifyExportFailure(error);
+    const message =
+      `Export ${exportId}: could not delete ${what} ` +
+      `(${category}: ${reason}); retried in the next run: ${describe(error)}`;
+    if (category === 'transient') {
+      this.logger.warn(message);
+      return;
+    }
+    if (this.reportedPermanentFailures.has(exportId)) {
+      this.logger.debug(message);
+      return;
+    }
+    if (
+      this.reportedPermanentFailures.size >= MAX_REPORTED_PERMANENT_FAILURES
+    ) {
+      this.reportedPermanentFailures.clear();
+    }
+    this.reportedPermanentFailures.add(exportId);
+    this.logger.error(
+      `${message}. Retrying will not succeed until the cause (e.g. storage ` +
+        'permissions or configuration) is fixed.',
+    );
   }
 
   private count(
@@ -324,11 +379,17 @@ export class ExportCleanupTask
     modifiedBefore: Date,
   ): Promise<'deleted' | 'missing' | 'recent' | 'failed'> {
     try {
-      return await this.files.deleteIfUnmodifiedSince(file, modifiedBefore);
+      const result = await this.files.deleteIfUnmodifiedSince(
+        file,
+        modifiedBefore,
+      );
+      this.reportedPermanentFailures.delete(file.exportId);
+      return result;
     } catch (error) {
-      this.logger.warn(
-        `Export ${file.exportId}: could not delete a leftover ${file.kind} ` +
-          `file (retried later): ${describe(error)}`,
+      this.reportDeleteFailure(
+        file.exportId,
+        `a leftover ${file.kind} file`,
+        error,
       );
       return 'failed';
     }

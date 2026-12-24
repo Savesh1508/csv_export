@@ -28,10 +28,12 @@
     "migration:revert": "nest build && typeorm migration:revert -d dist/database/data-source.js",
     "migration:show": "nest build && typeorm migration:show -d dist/database/data-source.js",
     "migration:generate": "nest build && typeorm migration:generate -p -d dist/database/data-source.js",
-    "migration:create": "typeorm migration:create",
-    "seed:customers": "nest build && node dist/database/seeds/seed-customers.js"
+    "migration:create": "typeorm migration:create"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/lib-storage": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
     "@nestjs/common": "^12.0.1",
     "@nestjs/config": "^12.1.2",
     "@nestjs/core": "^12.0.1",

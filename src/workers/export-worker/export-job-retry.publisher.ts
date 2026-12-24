@@ -167,7 +167,7 @@ function carriedProperties(properties: MessageProperties): Options.Publish {
 }
 
 /**
- * Publishes delayed retries and dead letters of export jobs (Phase 11),
+ * Publishes delayed retries and dead letters of export jobs,
  * persistent and mandatory, and waits for the publisher confirm: a resolved
  * call means the broker has stored the message. Throws RabbitMqPublishError
  * otherwise (the caller must then not acknowledge the original delivery).

@@ -9,7 +9,7 @@ import type { Channel } from 'amqplib';
  * exchange `exports` (direct, durable)
  *   --[`export.requested`]--> queue `exports.jobs` (classic, durable)
  *
- * Phase 11 (retries and dead letters):
+ * Retries and dead letters:
  *
  * exchange `exports.retry` (direct, durable)
  *   --[`retry.<delay>ms`]--> queue `exports.retry.<delay>ms` (quorum, durable)
@@ -22,7 +22,7 @@ import type { Channel } from 'amqplib';
  *        no dead-letter exchange: messages stay until an operator removes
  *        them).
  *
- * `exports.jobs` keeps its Phase 05 arguments (no dead-letter exchange):
+ * `exports.jobs` has no dead-letter exchange:
  * the worker publishes dead letters itself, with publisher confirms. Retry
  * queues are declared only by the worker (they depend on its retry
  * settings, see {@link assertRetryTopology}); everything else by every

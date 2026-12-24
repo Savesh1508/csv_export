@@ -1,14 +1,21 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { errorMessage } from '../../common/error-message.js';
 import type {
   ExportRetryConfig,
   ExportWorkerConfig,
 } from '../../config/configuration.js';
-import type { CustomerFilters } from '../../modules/customers/customer-filters.js';
-import { InvalidCustomerFiltersError } from '../../modules/customers/customer-filters.js';
+import {
+  EXPORT_STORAGE,
+  type ExportFileUpload,
+  type ExportStorage,
+} from '../../infrastructure/storage/export-storage.js';
+import {
+  type CustomerFilters,
+  InvalidCustomerFiltersError,
+} from '../../modules/customers/customer-filters.js';
 import type { CustomerRecord } from '../../modules/customers/customers.repository.js';
 import { CustomersService } from '../../modules/customers/customers.service.js';
 import { ExportStatus } from '../../modules/exports/export-status.enum.js';
@@ -23,21 +30,14 @@ import {
   ExportProcessingError,
   type FailureClassification,
 } from './export-failure.classifier.js';
-import { canRetryAttempt } from './export-retry.policy.js';
 import { CsvFileWriter } from './csv-file-writer.js';
 import { CustomerCsvTransform } from './export-csv.js';
-import {
-  LocalExportFiles,
-  type TemporaryExportFile,
-} from '../../infrastructure/storage/local-export-files.js';
+import { canRetryAttempt } from './export-retry.policy.js';
 
 /**
- * ExportProcessingError: a processing failure with a message that is safe to
- * store in `exports.error_message` and show to users. Any other error is
- * stored as {@link INTERNAL_ERROR_MESSAGE}; its details are only logged.
+ * Stored in `exports.error_message` for any failure that is not an
+ * ExportProcessingError (whose message is user-safe); details are only logged.
  */
-export { ExportInterruptedError, ExportProcessingError };
-
 export const INTERNAL_ERROR_MESSAGE =
   'The export could not be generated because of an internal error.';
 export const INVALID_FILTERS_MESSAGE = 'The export filters are invalid.';
@@ -172,29 +172,32 @@ function throwIfAborted(signal: AbortSignal): void {
  *    already being processed, or final (Completed / Failed / Expired), and
  *    the job is skipped without changing anything. This makes duplicate and
  *    concurrent deliveries harmless, across all worker instances.
- * 2. Stream the matching customers into a temporary CSV file (Phase 07):
+ * 2. Stream the matching customers into an upload of the configured
+ *    ExportStorage:
  *
  *        PostgreSQL --keyset pages--> Readable (customer batches)
- *          --> CustomerCsvTransform (csv-stringify) --> CsvFileWriter (file)
+ *          --> CustomerCsvTransform (csv-stringify)
+ *          --> CsvFileWriter --> ExportFileUpload (storage)
  *
- *    joined with stream.pipeline, so backpressure flows from the file back
- *    to the database reads, and an error or abort anywhere destroys every
+ *    joined with stream.pipeline, so backpressure flows from the storage
+ *    back to the database reads, and an error or abort anywhere destroys every
  *    stream and stops further queries. Memory is bounded by a few batches,
  *    whatever the export size. `processed_records` is updated as rows are
  *    written (at most every PROGRESS_UPDATE_INTERVAL_MS).
- * 3. Rename the complete file to its key.
+ * 3. Complete the upload: the file becomes visible under its key.
  * 4. Processing -> Completed with `file_key`, `total_records` and
  *    `processed_records` (both the number of rows in the file),
  *    `completed_at`.
  *
- * Failures (Phase 11) are classified (classifyExportFailure):
+ * Failures are classified (classifyExportFailure):
  * - transient and `attempt < EXPORT_MAX_ATTEMPTS`: Processing -> Pending
  *   (markRetryPending, fenced like the final updates); the consumer then
  *   publishes a delayed retry message. The next claim increments attempts.
  * - transient on the last attempt: Processing -> Failed ("after N
  *   attempts"); permanent or unclassified: Processing -> Failed with the
  *   user-safe message. The consumer publishes a dead letter.
- * The temporary or final file is deleted once the new state is recorded.
+ * An unfinished upload is aborted; a completed file is deleted once the
+ * new state is recorded.
  * All these updates apply only to this run's claim, so they never overwrite
  * another state. If the new state cannot be recorded (e.g. PostgreSQL
  * unavailable), the result is `unrecorded` and the export stays Processing.
@@ -215,7 +218,7 @@ export class ExportProcessor {
   constructor(
     private readonly exportsRepository: ExportsRepository,
     private readonly customersService: CustomersService,
-    private readonly files: LocalExportFiles,
+    @Inject(EXPORT_STORAGE) private readonly files: ExportStorage,
     configService: ConfigService,
   ) {
     this.batchSize =
@@ -291,24 +294,22 @@ export class ExportProcessor {
   }
 
   /**
-   * Streams the batches into a temporary CSV file and publishes it under the
-   * export's key. On any failure (including an abort) the pipeline's streams
-   * are destroyed, no further batch is read, the temporary file is deleted,
-   * and the error is rethrown (an abort as INTERRUPTED_MESSAGE).
+   * Streams the batches into a storage upload and completes it, publishing
+   * the file under the export's key. On any failure (including an abort)
+   * the pipeline's streams are destroyed, no further batch is read, the
+   * upload is aborted, and the error is rethrown (an abort as
+   * INTERRUPTED_MESSAGE).
    */
   private async writeCsvFile(
     claimed: ClaimedExport,
     batches: AsyncGenerator<CustomerRecord[], void, undefined>,
     signal: AbortSignal,
   ): Promise<{ fileKey: string; records: number }> {
-    let temporary: TemporaryExportFile | null = null;
+    let upload: ExportFileUpload | null = null;
     try {
-      temporary = await this.files.createTemporary(claimed.id);
+      upload = await this.files.beginUpload(claimed.id);
       const transform = new CustomerCsvTransform();
-      const writer = new CsvFileWriter(
-        temporary.handle,
-        this.progressReporter(claimed),
-      );
+      const writer = new CsvFileWriter(upload, this.progressReporter(claimed));
       await pipeline(
         // highWaterMark 1: the reader fetches at most one batch ahead.
         Readable.from(batches, { objectMode: true, highWaterMark: 1 }),
@@ -321,15 +322,16 @@ export class ExportProcessor {
           `Wrote ${writer.recordsWritten} of ${transform.recordsEncoded} encoded records.`,
         );
       }
-      const fileKey = await this.files.publish(temporary);
-      temporary = null;
+      await upload.complete();
+      const fileKey = upload.fileKey;
+      upload = null;
       return { fileKey, records: writer.recordsWritten };
     } catch (error) {
-      // The generator may not have been started (e.g. createTemporary
-      // failed); return() ends it either way, so no query runs later.
+      // The generator may not have been started (e.g. beginUpload failed);
+      // return() ends it either way, so no query runs later.
       await batches.return(undefined).catch(() => undefined);
-      if (temporary !== null) {
-        await this.discardTemporary(claimed.id, temporary);
+      if (upload !== null) {
+        await this.abortUpload(claimed.id, upload);
       }
       if (signal.aborted && !(error instanceof ExportProcessingError)) {
         throw new ExportInterruptedError(INTERRUPTED_MESSAGE, { cause: error });
@@ -364,16 +366,19 @@ export class ExportProcessor {
     };
   }
 
-  /** Best effort: a leftover temporary file is logged, not a failure. */
-  private async discardTemporary(
+  /**
+   * Best effort: an upload that cannot be aborted is logged, not a failure
+   * (the cleanup task deletes leftovers later).
+   */
+  private async abortUpload(
     exportId: string,
-    file: TemporaryExportFile,
+    upload: ExportFileUpload,
   ): Promise<void> {
     try {
-      await this.files.discard(file);
+      await upload.abort();
     } catch (error) {
       this.logger.warn(
-        `Export ${exportId}: could not delete temporary file of ${file.fileKey}: ${errorMessage(error)}`,
+        `Export ${exportId}: could not abort the upload of ${upload.fileKey}: ${errorMessage(error)}`,
       );
     }
   }
@@ -482,7 +487,7 @@ export class ExportProcessor {
     classification: FailureClassification,
     recordError: unknown,
   ): ExportJobResult {
-    // The export stays Processing (stuck-export recovery: Phase 12).
+    // The export stays Processing: there is no stuck-export recovery yet.
     this.logger.error(
       `Export ${claimed.id}: the outcome of attempt ${claimed.attempt} could ` +
         `not be recorded (${classifyExportFailure(recordError).reason}): ` +

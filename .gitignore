@@ -20,7 +20,7 @@ logs/
 npm-debug.log*
 
 # Generated export files (EXPORT_FILES_DIR default)
-storage/
+/storage/
 
 # Temporary and local generated files
 tmp/

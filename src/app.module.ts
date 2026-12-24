@@ -2,9 +2,12 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import configuration from './config/configuration.js';
 import { DatabaseModule } from './database/database.module.js';
-import { CustomersModule } from './modules/customers/customers.module.js';
 import { ExportsModule } from './modules/exports/exports.module.js';
 
+/**
+ * Root module of the HTTP API. Customer rows are read only by the Export
+ * Worker, so CustomersModule is imported there, not here.
+ */
 @Module({
   imports: [
     ConfigModule.forRoot({
@@ -13,7 +16,6 @@ import { ExportsModule } from './modules/exports/exports.module.js';
       load: [configuration],
     }),
     DatabaseModule,
-    CustomersModule,
     ExportsModule,
   ],
 })
