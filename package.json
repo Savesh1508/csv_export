@@ -1,0 +1,62 @@
+{
+  "name": "async-csv-export",
+  "version": "0.0.1",
+  "description": "Asynchronous CSV export service for customer data",
+  "author": "",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "nest build",
+    "start": "nest start",
+    "start:dev": "nest start --watch",
+    "start:debug": "nest start --debug --watch",
+    "start:prod": "node dist/main.js",
+    "start:worker": "nest start --entryFile workers/export-worker/main",
+    "start:worker:dev": "nest start --watch --entryFile workers/export-worker/main",
+    "start:worker:prod": "node dist/workers/export-worker/main.js",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "nest build && node --test --test-concurrency=1 \"test/**/*.test.mjs\"",
+    "migration:run": "nest build && typeorm migration:run -d dist/database/data-source.js",
+    "migration:revert": "nest build && typeorm migration:revert -d dist/database/data-source.js",
+    "migration:show": "nest build && typeorm migration:show -d dist/database/data-source.js",
+    "migration:generate": "nest build && typeorm migration:generate -p -d dist/database/data-source.js",
+    "migration:create": "typeorm migration:create",
+    "seed:customers": "nest build && node dist/database/seeds/seed-customers.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "^12.0.1",
+    "@nestjs/config": "^12.1.2",
+    "@nestjs/core": "^12.0.1",
+    "@nestjs/platform-express": "^12.0.1",
+    "@nestjs/typeorm": "^12.0.4",
+    "amqplib": "^2.4.4",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.15.1",
+    "csv-stringify": "^6.9.0",
+    "pg": "^8.23.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.1",
+    "typeorm": "^1.1.4"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@nestjs/cli": "^12.0.0",
+    "@nestjs/schematics": "^12.0.0",
+    "@types/express": "^5.0.0",
+    "@types/node": "^24.0.0",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "globals": "^17.15.1",
+    "prettier": "^3.4.2",
+    "typescript": "^6.0.2",
+    "typescript-eslint": "^8.77.0"
+  }
+}

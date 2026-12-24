@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Test coverage
+coverage/
+.nyc_output/
+
+# Environment variables (keep .env.example committed)
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Generated export files (EXPORT_FILES_DIR default)
+storage/
+
+# Temporary and local generated files
+tmp/
+temp/
+.tmp/
+*.tmp
+.cache/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE / editor
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+*.swo
+
+# CSV files (generated exports)
+*.csv
+
+# Local docs (not published)
+PROJECT_GUIDE.md
+PROJECT_PLAN.md
