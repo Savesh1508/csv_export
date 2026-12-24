@@ -33,7 +33,7 @@ import { canRetryClaim, retryDelayMs } from './export-retry.policy.js';
  * Every delivery ends with exactly one settlement, and a message is
  * acknowledged only once its outcome is durable: committed in PostgreSQL
  * and, where the outcome needs a message, that message confirmed by the
- * broker (Phase 11):
+ * broker:
  *
  * | Result of ExportProcessor.run             | Message published first          |
  * |-------------------------------------------|----------------------------------|
@@ -190,7 +190,7 @@ export class ExportJobConsumer implements OnModuleInit, RabbitMqConsumer {
       case 'unrecorded': {
         // The export stays Processing: a delayed copy checks its state again
         // later (Pending -> claimed; Failed -> dead letter; still Processing
-        // -> skipped until Phase 12 recovery). With no retry queue at all
+        // -> skipped; nothing recovers stuck exports yet). With no retry queue at all
         // (EXPORT_MAX_ATTEMPTS=1), the job goes to the dead-letter queue.
         if (this.retryConfig.maxAttempts > 1) {
           const retry = Math.min(

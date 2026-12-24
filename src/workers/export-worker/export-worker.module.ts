@@ -13,7 +13,7 @@ import { ExportCleanupTask } from './export-cleanup.task.js';
 import { ExportJobConsumer } from './export-job.consumer.js';
 import { ExportJobRetryPublisher } from './export-job-retry.publisher.js';
 import { ExportProcessor } from './export-processor.service.js';
-import { LocalExportFiles } from '../../infrastructure/storage/local-export-files.js';
+import { StorageModule } from '../../infrastructure/storage/storage.module.js';
 
 /**
  * Root module of the Export Worker process (src/workers/export-worker/main.ts).
@@ -23,7 +23,7 @@ import { LocalExportFiles } from '../../infrastructure/storage/local-export-file
  * The worker also runs the expiration cleanup (ExportCleanupTask): it is the
  * only process that deletes export files.
  *
- * Retries and dead letters (Phase 11): ExportJobRetryPublisher declares the
+ * Retries and dead letters: ExportJobRetryPublisher declares the
  * retry queues of EXPORT_MAX_ATTEMPTS / EXPORT_RETRY_*_DELAY_MS and
  * publishes retries and dead letters for ExportJobConsumer.
  */
@@ -37,11 +37,11 @@ import { LocalExportFiles } from '../../infrastructure/storage/local-export-file
     DatabaseModule,
     RabbitMqModule,
     CustomersModule,
+    StorageModule,
     TypeOrmModule.forFeature([Export]),
   ],
   providers: [
     ExportsRepository,
-    LocalExportFiles,
     ExportProcessor,
     ExportJobRetryPublisher,
     ExportJobConsumer,

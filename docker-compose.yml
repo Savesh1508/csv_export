@@ -1,6 +1,6 @@
 # Local development infrastructure for Async CSV Export.
 #
-# Only backing services run here; the NestJS API and Worker run on the host.
+# Only backing services run here (PostgreSQL, RabbitMQ, MinIO); the NestJS API and Worker run on the host.
 # All credentials and host ports come from `.env` (see `.env.example`).
 # Ports are bound to 127.0.0.1 so the services are not reachable from the network.
 
@@ -53,9 +53,72 @@ services:
     networks:
       - csv-export
 
+  # Local S3-compatible object storage. A community build of MinIO
+  # (the upstream project no longer publishes images), pinned to a release.
+  # The application reaches it with the AWS SDK, as it would reach AWS S3.
+  minio:
+    image: pgsty/minio:RELEASE.2026-04-17T00-00-00Z
+    restart: unless-stopped
+    command: ['server', '/data', '--console-address', ':9001']
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      # Key of the built-in KMS: required for SSE-S3 default encryption.
+      MINIO_KMS_SECRET_KEY: ${MINIO_KMS_SECRET_KEY:?MINIO_KMS_SECRET_KEY is required}
+    ports:
+      - '127.0.0.1:${MINIO_PORT:-9000}:9000'
+      - '127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001'
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:9000/minio/health/live']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - csv-export
+
+  # Creates and configures the bucket and the application user
+  # (infra/minio/init.sh; idempotent, runs on every `up`). It then stays up,
+  # idle, and reports healthy: `docker compose up --wait` treats any exited
+  # container as a failure, even a successful one-shot, and this way it
+  # also waits until the bucket is ready. If the script fails, the
+  # container exits with its error and `--wait` fails.
+  minio-init:
+    image: pgsty/minio:RELEASE.2026-04-17T00-00-00Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      [
+        'bash',
+        '-c',
+        'bash /init/minio/init.sh && touch /tmp/ready && exec sleep infinity',
+      ]
+    # PID 1 init process: `sleep` stops at once on `docker compose stop`.
+    init: true
+    restart: 'no'
+    healthcheck:
+      test: ['CMD', 'test', '-f', '/tmp/ready']
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      S3_BUCKET: ${S3_BUCKET:?S3_BUCKET is required}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?S3_ACCESS_KEY_ID is required}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?S3_SECRET_ACCESS_KEY is required}
+    volumes:
+      - ./infra:/init:ro
+    networks:
+      - csv-export
+
 volumes:
   postgres-data:
   rabbitmq-data:
+  minio-data:
 
 networks:
   csv-export:

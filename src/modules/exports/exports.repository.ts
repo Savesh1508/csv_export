@@ -121,10 +121,11 @@ export const EXPORT_RETENTION_SQL = `interval '24 hours'`;
 const EXPIRES_AT_CURSOR_SQL = `to_char("expires_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24":"MI":"SS.US"Z"')`;
 
 /**
- * If the file system stalls while an expiration transaction holds its row
- * lock, PostgreSQL ends the session after this long, releasing the lock.
+ * If storage stalls while a cleanup transaction (expiration or leftover-file
+ * sweep) holds a row lock, PostgreSQL ends the session after this long,
+ * releasing the lock.
  */
-const EXPIRE_IDLE_TIMEOUT = '60s';
+const LOCK_IDLE_TIMEOUT = '60s';
 
 /** A Completed export past its `expires_at`, found by the cleanup scan. */
 export interface ExpiredExportCandidate {
@@ -432,7 +433,7 @@ export class ExportsRepository {
   }
 
   /**
-   * Export Worker (Phase 11): Processing -> Pending for the processing run
+   * Export Worker: Processing -> Pending for the processing run
    * that claimed the export (`attempt`), after a transient failure, so that a
    * later delivery (the delayed retry message) can claim it again with the
    * unchanged claim, which increments `attempts`. Returns false, changing
@@ -566,7 +567,7 @@ export class ExportsRepository {
   ): Promise<ExpiredFileRemoval | null> {
     return this.repository.manager.transaction(async (manager) => {
       await manager.query(
-        `SET LOCAL idle_in_transaction_session_timeout = '${EXPIRE_IDLE_TIMEOUT}'`,
+        `SET LOCAL idle_in_transaction_session_timeout = '${LOCK_IDLE_TIMEOUT}'`,
       );
       const locked: { file_key: string | null }[] = await manager.query(
         `SELECT "file_key"
@@ -622,7 +623,7 @@ export class ExportsRepository {
   ): Promise<T | null> {
     return this.repository.manager.transaction(async (manager) => {
       await manager.query(
-        `SET LOCAL idle_in_transaction_session_timeout = '${EXPIRE_IDLE_TIMEOUT}'`,
+        `SET LOCAL idle_in_transaction_session_timeout = '${LOCK_IDLE_TIMEOUT}'`,
       );
       const locked: unknown[] = await manager.query(
         `SELECT 1

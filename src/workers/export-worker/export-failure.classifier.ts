@@ -4,9 +4,10 @@ import { InvalidCustomerFiltersError } from '../../modules/customers/customer-fi
  * Category of a processing failure:
  * - `transient`: on an explicit list of temporary infrastructure errors
  *   (PostgreSQL connectivity / resource / concurrency errors, network
- *   errors, temporary file-system errors) or a shutdown interruption. May be
- *   retried.
- * - `permanent`: known not to succeed on retry (invalid stored filters or
+ *   errors, temporary file-system errors, S3 throttling and server errors)
+ *   or a shutdown interruption. May be retried.
+ * - `permanent`: known not to succeed on retry (invalid stored filters,
+ *   S3 configuration errors such as a denied access or a missing bucket, or
  *   other known processing errors).
  * - `unclassified`: anything else. Treated like `permanent` (never retried),
  *   so an unknown error can never cause a retry loop; reported separately so
@@ -18,7 +19,8 @@ export interface FailureClassification {
   category: FailureCategory;
   /**
    * Short, safe code for logs and dead-letter metadata (no message text,
-   * data or paths), e.g. `pg-08006`, `fs-EBUSY`, `interrupted`.
+   * data or paths), e.g. `pg-08006`, `fs-EBUSY`, `s3-SlowDown`,
+   * `interrupted`.
    */
   reason: string;
 }
@@ -109,6 +111,72 @@ const TRANSIENT_PG_MESSAGES = [
   /^Cannot use a pool after calling end on the pool/,
 ];
 
+/**
+ * S3 error names (AWS SDK service exceptions) of temporary conditions:
+ * throttling, timeouts and server-side errors. Any S3 server fault with an
+ * HTTP status of 500, 502, 503 or 504 is transient as well.
+ */
+const TRANSIENT_S3_ERRORS = new Set([
+  'SlowDown',
+  'ServiceUnavailable',
+  'InternalError',
+  'RequestTimeout',
+  'Throttling',
+  'ThrottlingException',
+  'RequestThrottled',
+  'TooManyRequestsException',
+  'RequestLimitExceeded',
+  'BandwidthLimitExceeded',
+  // The SDK's own request / connection timeouts.
+  'TimeoutError',
+]);
+const TRANSIENT_S3_STATUSES = new Set([500, 502, 503, 504]);
+
+/**
+ * HTTP statuses of S3 errors that are always permanent (credentials or
+ * permissions), whatever the error name. Needed because responses to HEAD
+ * requests (HeadObject) have no body: their errors carry only the status,
+ * e.g. `UnknownError` with 403.
+ */
+const PERMANENT_S3_STATUSES = new Set([401, 403]);
+
+/**
+ * S3 errors that are configuration problems (credentials, permissions, the
+ * bucket): retrying does not fix them.
+ */
+const PERMANENT_S3_ERRORS = new Set([
+  'AccessDenied',
+  'AllAccessDisabled',
+  'InvalidAccessKeyId',
+  'SignatureDoesNotMatch',
+  'NoSuchBucket',
+  'InvalidBucketName',
+  'PermanentRedirect',
+]);
+
+/** Name and HTTP status of an AWS SDK service exception, or null. */
+function s3ErrorOf(
+  value: unknown,
+): { name: string; status: number | undefined } | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  const { name, $metadata } = value as {
+    name?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+  };
+  if (typeof name !== 'string') {
+    return null;
+  }
+  // `$metadata` marks errors of the AWS SDK; TimeoutError is the SDK's
+  // request handler's own error, without it.
+  if (typeof $metadata !== 'object' || $metadata === null) {
+    return name === 'TimeoutError' ? { name, status: undefined } : null;
+  }
+  const status = $metadata.httpStatusCode;
+  return { name, status: typeof status === 'number' ? status : undefined };
+}
+
 const MAX_DEPTH = 8;
 
 /** The error and everything it wraps (cause, driverError, AggregateError). */
@@ -150,6 +218,17 @@ function codeOf(value: unknown): string | null {
 }
 
 function transientReason(value: unknown): string | null {
+  const s3Error = s3ErrorOf(value);
+  if (
+    s3Error !== null &&
+    (TRANSIENT_S3_ERRORS.has(s3Error.name) ||
+      (s3Error.status !== undefined &&
+        TRANSIENT_S3_STATUSES.has(s3Error.status)))
+  ) {
+    return TRANSIENT_S3_ERRORS.has(s3Error.name)
+      ? `s3-${s3Error.name}`
+      : `s3-http-${s3Error.status}`;
+  }
   const code = codeOf(value);
   if (code !== null) {
     // Node.js codes first: some (EBUSY, EPIPE) also look like a SQLSTATE.
@@ -199,6 +278,18 @@ export function classifyExportFailure(error: unknown): FailureClassification {
       !(value instanceof ExportInterruptedError)
     ) {
       return { category: 'permanent', reason: value.reason };
+    }
+  }
+  for (const value of chain) {
+    const s3Error = s3ErrorOf(value);
+    if (s3Error !== null && PERMANENT_S3_ERRORS.has(s3Error.name)) {
+      return { category: 'permanent', reason: `s3-${s3Error.name}` };
+    }
+    if (
+      s3Error?.status !== undefined &&
+      PERMANENT_S3_STATUSES.has(s3Error.status)
+    ) {
+      return { category: 'permanent', reason: `s3-http-${s3Error.status}` };
     }
   }
   for (const value of chain) {

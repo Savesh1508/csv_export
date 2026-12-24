@@ -2,7 +2,7 @@
 
 A NestJS service for exporting filtered customer records to CSV files in the background.
 
-> **Status:** Phases 00–11 are complete. PostgreSQL and RabbitMQ run locally through Docker Compose. The application connects to PostgreSQL through TypeORM, the database schema (`customers`, `exports`) is managed by migrations, the Customers module retrieves customers by export filters (internal service), and `POST /api/exports` creates export requests with idempotency and publishes an export job to RabbitMQ. A separate **Export Worker** process consumes the jobs, streams the CSV file to local storage with keyset pagination and bounded memory, and marks the export `Completed` or `Failed`. `GET /api/exports/:id` returns the status and `GET /api/exports/:id/download` streams the file to its owner. Completed exports can be downloaded for 24 hours; the worker then deletes the file and marks the export `Expired`. Export status is always read from PostgreSQL (the Phase 10 Redis cache was removed in the project audit; see [Why there is no Redis](#why-there-is-no-redis)). Transient processing failures are retried a bounded number of times with exponential backoff through RabbitMQ retry queues, and jobs that cannot succeed go to a dead-letter queue (Phase 11). There is **no rate limiting, stuck-export recovery (Phase 12), storage abstraction (Phase 14) or S3 (Phases 15–16) yet**. See [`PROJECT_PLAN.md`](./PROJECT_PLAN.md) for the architecture and roadmap.
+> **Overview.** `POST /api/exports` validates the filters, stores the export request (idempotent per user with `Idempotency-Key`) and publishes a job to RabbitMQ. A separate **Export Worker** process consumes the job, streams the matching customers from PostgreSQL with keyset pagination into S3 (MinIO locally) with a multipart upload, in bounded memory, and marks the export `Completed` or `Failed`. `GET /api/exports/:id` returns the status, and `GET /api/exports/:id/download` redirects the owner to a short-lived presigned URL (or streams the file with local storage). Completed exports can be downloaded for 24 hours; the worker then deletes the file and marks the export `Expired`. Transient failures are retried with exponential backoff through RabbitMQ retry queues; jobs that cannot succeed go to a dead-letter queue. Not implemented: rate limiting and recovery of exports stuck in `Processing` after a worker crash.
 
 ## Technology stack
 
@@ -19,9 +19,9 @@ Currently used:
 | Validation    | `class-validator` + `class-transformer` (NestJS `ValidationPipe`)     |
 | Linting       | ESLint 10 + `typescript-eslint`                                       |
 | Formatting    | Prettier                                                              |
-| Local infra   | Docker Compose: PostgreSQL 18, RabbitMQ 4 (with management plugin)    |
+| Local infra   | Docker Compose: PostgreSQL 18, RabbitMQ 4 (management), MinIO (S3)    |
 
-CSV files are generated with `csv-stringify` (Phase 07). Planned for later phases (not installed yet): AWS S3.
+CSV files are generated with `csv-stringify`. S3 is reached with the AWS SDK v3 (`@aws-sdk/client-s3`, `@aws-sdk/lib-storage` for multipart uploads, `@aws-sdk/s3-request-presigner` for download URLs). See [S3 bucket](#s3-bucket) and [S3 storage](#s3-storage).
 
 ## Prerequisites
 
@@ -76,14 +76,15 @@ The application connects to RabbitMQ using the same `RABBITMQ_*` variables as Do
 | `RABBITMQ_SHUTDOWN_TIMEOUT_MS`      | `10000`     | How long shutdown waits for jobs in progress before aborting them (`1000`–`3600000`). |
 | `EXPORT_DISPATCH_RETRY_INTERVAL_MS` | `30000`     | How often undispatched exports are published again (`1000`–`3600000`).                |
 
-The app refuses to start if `RABBITMQ_USER` or `RABBITMQ_PASSWORD` is missing or any value above is invalid. The TypeORM CLI and the seed script need only the `POSTGRES_*` variables.
+The app refuses to start if `RABBITMQ_USER` or `RABBITMQ_PASSWORD` is missing or any value above is invalid. The TypeORM CLI needs only the `POSTGRES_*` variables.
 
-The Export Worker uses the same `POSTGRES_*` and `RABBITMQ_*` variables, plus the variables below. `EXPORT_FILES_DIR` is also read by the API, which serves downloads from it (Phase 08), so the API and the worker must point to the same directory.
+The Export Worker uses the same `POSTGRES_*` and `RABBITMQ_*` variables, plus the variables below. `STORAGE_DRIVER`, `EXPORT_FILES_DIR` and the `S3_*` variables are also read by the API, which serves downloads from the storage, so the API and the worker must use the same storage settings.
 
-| Variable            | Default           | Description                                                                         |
-| ------------------- | ----------------- | ----------------------------------------------------------------------------------- |
-| `EXPORT_FILES_DIR`  | `storage/exports` | Directory for generated CSV files (relative paths: from the working directory).     |
-| `EXPORT_BATCH_SIZE` | `1000`            | Customers read per keyset-pagination query while streaming an export (`1`–`10000`). |
+| Variable            | Default           | Description                                                                          |
+| ------------------- | ----------------- | ------------------------------------------------------------------------------------ |
+| `STORAGE_DRIVER`    | `local`           | `s3` (S3 bucket, see below; `.env.example` sets it) or `local` (`EXPORT_FILES_DIR`). |
+| `EXPORT_FILES_DIR`  | `storage/exports` | `local` driver: directory for generated CSV files (relative: from the working dir).  |
+| `EXPORT_BATCH_SIZE` | `1000`            | Customers read per keyset-pagination query while streaming an export (`1`–`10000`).  |
 
 Expiration cleanup (worker only, see [Expiration and cleanup](#expiration-and-cleanup)):
 
@@ -106,20 +107,42 @@ The worker refuses to start if a value is invalid.
 
 In the worker, `RABBITMQ_PREFETCH` is the number of exports one worker process handles at the same time (the limit on concurrent exports per process).
 
-`EXPORT_JOB_CONSUMER_ENABLED` (Phase 05) has been removed and is ignored if it is set. The API never consumes export jobs. Jobs are consumed only by a running worker process (`npm run start:worker*`), so starting the worker is the explicit way to turn processing on.
+`EXPORT_JOB_CONSUMER_ENABLED` has been removed and is ignored if it is set. The API never consumes export jobs. Jobs are consumed only by a running worker process (`npm run start:worker*`), so starting the worker is the explicit way to turn processing on.
 
 Docker Compose reads the following variables from `.env`. The credentials are required (Compose refuses to start without them), and the host ports fall back to the defaults shown. Replace the `change_me_*` passwords with your own local values.
 
-| Variable                   | Example              | Description                                               |
-| -------------------------- | -------------------- | --------------------------------------------------------- |
-| `POSTGRES_PORT`            | `5433`               | Host port mapped to PostgreSQL (`5432` in the container). |
-| `POSTGRES_DB`              | `csv_export`         | Database created on first start.                          |
-| `POSTGRES_USER`            | `csv_export`         | Database superuser created on first start.                |
-| `POSTGRES_PASSWORD`        | `change_me_postgres` | Password for `POSTGRES_USER`.                             |
-| `RABBITMQ_PORT`            | `5672`               | Host port for AMQP.                                       |
-| `RABBITMQ_MANAGEMENT_PORT` | `15672`              | Host port for the management UI/HTTP API.                 |
-| `RABBITMQ_USER`            | `csv_export`         | RabbitMQ user created on first start.                     |
-| `RABBITMQ_PASSWORD`        | `change_me_rabbitmq` | Password for `RABBITMQ_USER`.                             |
+| Variable                   | Example                | Description                                               |
+| -------------------------- | ---------------------- | --------------------------------------------------------- |
+| `POSTGRES_PORT`            | `5433`                 | Host port mapped to PostgreSQL (`5432` in the container). |
+| `POSTGRES_DB`              | `csv_export`           | Database created on first start.                          |
+| `POSTGRES_USER`            | `csv_export`           | Database superuser created on first start.                |
+| `POSTGRES_PASSWORD`        | `change_me_postgres`   | Password for `POSTGRES_USER`.                             |
+| `RABBITMQ_PORT`            | `5672`                 | Host port for AMQP.                                       |
+| `RABBITMQ_MANAGEMENT_PORT` | `15672`                | Host port for the management UI/HTTP API.                 |
+| `RABBITMQ_USER`            | `csv_export`           | RabbitMQ user created on first start.                     |
+| `RABBITMQ_PASSWORD`        | `change_me_rabbitmq`   | Password for `RABBITMQ_USER`.                             |
+| `MINIO_ROOT_USER`          | `csv_export_admin`     | MinIO administrator (used only by `minio-init`).          |
+| `MINIO_ROOT_PASSWORD`      | `change_me_minio_root` | Password for `MINIO_ROOT_USER` (at least 8 characters).   |
+| `MINIO_PORT`               | `9000`                 | Host port for the S3 API.                                 |
+| `MINIO_CONSOLE_PORT`       | `9001`                 | Host port for the MinIO web console.                      |
+| `MINIO_KMS_SECRET_KEY`     | `minio-kms:<base64>`   | Built-in KMS key for SSE-S3 (32 random bytes, base64).    |
+| `S3_BUCKET`                | `csv-exports`          | Bucket created and configured by `minio-init`.            |
+| `S3_ACCESS_KEY_ID`         | `csv-export-app`       | Application user created by `minio-init`.                 |
+| `S3_SECRET_ACCESS_KEY`     | `change_me_s3_app`     | Its secret key (at least 8 characters).                   |
+
+With `STORAGE_DRIVER=s3` the API and the worker also read (both refuse to start on an invalid value):
+
+| Variable                                    | Default                 | Description                                                                    |
+| ------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------ |
+| `S3_BUCKET`                                 | (required)              | Bucket of the export files (objects `exports/<exportId>.csv`).                 |
+| `S3_REGION`                                 | `us-east-1`             | Region of the bucket.                                                          |
+| `S3_ENDPOINT`                               | (empty: AWS S3)         | Custom endpoint, e.g. MinIO `http://127.0.0.1:9000`.                           |
+| `S3_FORCE_PATH_STYLE`                       | `true` with an endpoint | Bucket in the URL path (MinIO); `false` for AWS.                               |
+| `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | (empty)                 | Both or neither. Empty: the default AWS credential chain (role, profile, SSO). |
+| `S3_PUBLIC_ENDPOINT`                        | (empty: `S3_ENDPOINT`)  | Endpoint written into download URLs, when clients reach the storage elsewhere. |
+| `S3_PRESIGNED_URL_TTL_SECONDS`              | `300`                   | Lifetime of a download URL (`1`–`3600`); never past the export's `expires_at`. |
+| `S3_UPLOAD_PART_SIZE_MB`                    | `16`                    | Multipart part size (`5`–`512`); 10,000 parts make objects up to ~160 GiB.     |
+| `S3_UPLOAD_QUEUE_SIZE`                      | `4`                     | Parts uploaded at once (`1`–`16`); memory per export ≈ part size × this.       |
 
 The default PostgreSQL host port is `5433`, so it doesn't clash with a locally installed PostgreSQL on `5432`.
 
@@ -127,23 +150,85 @@ The default PostgreSQL host port is `5433`, so it doesn't clash with a locally i
 
 ## Local infrastructure (Docker Compose)
 
-`docker-compose.yml` runs only the backing services. The API (and the worker, later) run on the host and connect through `127.0.0.1`. Every port is bound to `127.0.0.1` only.
+`docker-compose.yml` runs only the backing services (PostgreSQL, RabbitMQ, MinIO). The API (and the worker, later) run on the host and connect through `127.0.0.1`. Every port is bound to `127.0.0.1` only.
 
-| Service    | Image                          | Host port(s)                                | Volume          | Healthcheck                                    |
-| ---------- | ------------------------------ | ------------------------------------------- | --------------- | ---------------------------------------------- |
-| PostgreSQL | `postgres:18-alpine`           | `POSTGRES_PORT`                             | `postgres-data` | `pg_isready`                                   |
-| RabbitMQ   | `rabbitmq:4-management-alpine` | `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT` | `rabbitmq-data` | `rabbitmq-diagnostics check_port_connectivity` |
+| Service    | Image                                      | Host port(s)                                | Volume          | Healthcheck                                                                       |
+| ---------- | ------------------------------------------ | ------------------------------------------- | --------------- | --------------------------------------------------------------------------------- |
+| PostgreSQL | `postgres:18-alpine`                       | `POSTGRES_PORT`                             | `postgres-data` | `pg_isready`                                                                      |
+| RabbitMQ   | `rabbitmq:4-management-alpine`             | `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT` | `rabbitmq-data` | `rabbitmq-diagnostics check_port_connectivity`                                    |
+| MinIO      | `pgsty/minio:RELEASE.2026-04-17T00-00-00Z` | `MINIO_PORT`, `MINIO_CONSOLE_PORT`          | `minio-data`    | `curl /minio/health/live`                                                         |
+| minio-init | (same image)                               | —                                           | —               | healthy once the bucket is configured (then idles; a failed setup exits non-zero) |
 
 ```bash
 docker compose up -d --wait        # start everything and wait until all services are healthy
 docker compose ps                  # status and health
-docker compose logs -f [service]   # follow logs (postgres | rabbitmq)
+docker compose logs -f [service]   # follow logs (postgres | rabbitmq | minio | minio-init)
 docker compose stop                # stop containers, keep containers and volumes
 docker compose down                # remove containers and network, keep volumes (data survives)
 docker compose down -v             # ALSO delete volumes: wipes all local data
 ```
 
 RabbitMQ management UI: <http://localhost:15672> (log in with `RABBITMQ_USER` / `RABBITMQ_PASSWORD`).
+
+MinIO console: <http://localhost:9001> (log in with `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`).
+
+### S3 bucket
+
+Exports are stored in a private S3 bucket (`STORAGE_DRIVER=s3`). Locally the bucket lives in **MinIO**, an S3-compatible server, so the project runs without an AWS account. The application talks to it with the AWS SDK, exactly as to AWS S3; only the endpoint and credentials differ. MinIO's upstream project no longer publishes Docker images, so Compose uses a community build pinned to a release.
+
+`minio-init` runs [`infra/minio/init.sh`](./infra/minio/init.sh) on every `docker compose up`, then stays up, idle, and reports healthy, so `docker compose up --wait` returns only once the bucket is ready. (`--wait` treats any stopped container as a failure, even a one-shot that succeeded.) Each step converges to the same state, so running it again changes nothing:
+
+| Setting            | Local (MinIO)                                                                | AWS S3                                                                |
+| ------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Bucket             | `S3_BUCKET`, un-versioned                                                    | same; names are global, so pick a unique one                          |
+| Public access      | anonymous access `private`                                                   | Block Public Access (all four), ACLs disabled (`BucketOwnerEnforced`) |
+| Encryption         | default SSE-S3 (`MINIO_KMS_SECRET_KEY`)                                      | default SSE-S3 (`AES256`)                                             |
+| TLS only           | — (local HTTP)                                                               | bucket policy denying `aws:SecureTransport = false`                   |
+| Lifecycle          | `exports/` objects expire after 2 days                                       | same, plus abort incomplete multipart uploads after 1 day             |
+| Unfinished uploads | removed by MinIO after 24 h (`stale_uploads_expiry`)                         | lifecycle rule above                                                  |
+| Application access | user `S3_ACCESS_KEY_ID` with [`app-policy.json`](./infra/s3/app-policy.json) | same policy, attached to the role the API and worker run as           |
+
+- **Keys.** Every object lives under `exports/`, as `exports/<exportId>.csv`.
+- **Lifecycle is a backstop.** The 24-hour limit is enforced by the application: downloads check `expires_at`, and the cleanup task deletes files and marks exports `Expired`. S3 lifecycle works in whole days (rounded up to midnight UTC) and runs asynchronously. A 2-day rule removes anything the cleanup missed, and never deletes a file that can still be downloaded.
+- **Least privilege.** The application policy allows only `PutObject`, `GetObject`, `DeleteObject`, `AbortMultipartUpload` and `ListMultipartUploadParts` on `exports/*`, plus `ListBucket` on the bucket (for the orphan sweep; also needed on AWS so that a missing object is a `404`, not a `403`: S3 hides missing keys from callers without `ListBucket`, and a prefix condition does not apply to `HeadObject`). The bucket holds only export files. It cannot change bucket settings, policies or lifecycle, cannot write outside `exports/`, and cannot create buckets. The root credentials are used only by `minio-init`.
+
+**Real AWS.** The same files configure an AWS bucket with the AWS CLI. These commands have not been run against AWS in this project (MinIO only):
+
+```bash
+BUCKET=csv-exports-<unique-suffix>
+REGION=us-east-1   # other regions: add --create-bucket-configuration LocationConstraint=$REGION
+
+aws s3api create-bucket --bucket "$BUCKET" --region "$REGION"
+aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-ownership-controls --bucket "$BUCKET" \
+  --ownership-controls 'Rules=[{ObjectOwnership=BucketOwnerEnforced}]'
+aws s3api put-bucket-encryption --bucket "$BUCKET" --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" \
+  --lifecycle-configuration file://infra/s3/lifecycle.json
+sed "s/BUCKET_NAME/$BUCKET/g" infra/s3/bucket-policy.json > bucket-policy.json
+aws s3api put-bucket-policy --bucket "$BUCKET" --policy file://bucket-policy.json
+sed "s/BUCKET_NAME/$BUCKET/g" infra/s3/app-policy.json > app-policy.json
+aws iam create-policy --policy-name csv-export-app --policy-document file://app-policy.json
+# Attach it to the IAM role (or user) the API and the worker run as:
+aws iam attach-role-policy --role-name <app-role> \
+  --policy-arn arn:aws:iam::<account-id>:policy/csv-export-app
+```
+
+On AWS, leave `S3_ENDPOINT`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` empty and set `S3_FORCE_PATH_STYLE=false`: the SDK then uses the default AWS credential chain (IAM role, profile or SSO), so no long-lived keys are stored.
+
+### S3 storage
+
+With `STORAGE_DRIVER=s3` (the setting in `.env.example`), `S3ExportStorage` ([`src/infrastructure/storage/s3-export-storage.ts`](./src/infrastructure/storage/s3-export-storage.ts)) implements the storage abstraction. Nothing else in the application knows which storage is used.
+
+- **Streaming multipart upload.** The worker's CSV stream is written into `Upload` from `@aws-sdk/lib-storage`, which sends parts of `S3_UPLOAD_PART_SIZE_MB` with `S3_UPLOAD_QUEUE_SIZE` in flight; a file smaller than one part is a single `PutObject`. Each write waits until the SDK has taken the bytes, so backpressure reaches the database reads: memory per export stays about part size × queue size (64 MiB by default) whatever the number of rows. Nothing is written to local disk.
+- **Atomic publish.** The object exists only once `CompleteMultipartUpload` (or the `PutObject`) succeeds, so a download can never see a partial file. A retried export uploads again and replaces the object.
+- **Failures and aborts.** On any failure, or a worker shutdown, the upload is aborted: `AbortMultipartUpload` frees the parts before the export is marked for retry or failed. If the worker dies before it can abort, the lifecycle rule (AWS) or MinIO itself removes the unfinished upload after a day. S3 throttling, timeouts and 5xx errors are transient and retried (export retry policy; the SDK also retries each request 3 times); `AccessDenied`, `NoSuchBucket`, invalid credentials and similar configuration errors fail the export at once (`s3-<ErrorName>` in the logs and dead letters).
+- **Downloads** are `302` redirects to presigned GET URLs (see [download](#get-apiexportsiddownload)). The browser downloads straight from S3; the API handles only the checks and the redirect.
+- **Cleanup.** Expiration (`DeleteObject` after a `HeadObject`, so a missing object is still reported as missing) and the orphan sweep (`ListObjectsV2` on `exports/`, page by page) work as with local files. S3 has no temporary objects to sweep.
+- **Switching storage.** Files are not moved between storages: after a switch, completed exports whose files are in the other storage answer `410` until they expire.
+- **AWS.** Create the bucket as in [S3 bucket](#s3-bucket), then set `S3_BUCKET`, `S3_REGION`, `S3_FORCE_PATH_STYLE=false`, and leave `S3_ENDPOINT` and the keys empty. Not run against AWS in this project.
 
 ## Running the application
 
@@ -201,14 +286,6 @@ Migrations so far:
 | `1798027396828-InitialSchema`          | `export_status_enum`, `customers`, `exports` and their indexes and constraints.                                                                                                                                                                           |
 | `1798029439687-AddExportsDispatchedAt` | Adds the nullable `exports.dispatched_at` column (when the export job was published).                                                                                                                                                                     |
 | `1798045000000-AddExportsExpiration`   | Sets `expires_at = completed_at + 24 hours` on older `Completed` exports that have none (not undone by revert), adds `CHK_exports_completed_expires_at` and the partial index `IDX_exports_completed_expires_at_id` (`expires_at, id`, `Completed` only). |
-
-## Seed data
-
-```bash
-npm run seed:customers   # builds, then inserts 64 deterministic customers
-```
-
-Seed customers have emails `seed.customer.NNN@example.com`. Re-running the seed deletes and re-inserts only those rows (in one transaction), so it is safe to run repeatedly. It refuses to run when `NODE_ENV=production`. The dataset spans 2025-06-01 to 2026-12-01 across five countries and includes Uzbekistan rows on the day boundaries of the example filters (`2026-01-01` .. `2026-11-05`).
 
 ## Customer filtering
 
@@ -278,7 +355,7 @@ Topology, declared by the application on every (re)connect:
 | Queue    | `exports.jobs`             | classic, durable, not exclusive, not auto-delete |
 | Binding  | `exports` → `exports.jobs` | routing key `export.requested`                   |
 
-Phase 11 adds the retry queues (declared by the worker) and the dead-letter queue (declared by every process); see [Retries and dead-letter queue](#retries-and-dead-letter-queue).
+The worker also uses retry queues (declared by the worker) and the dead-letter queue (declared by every process); see [Retries and dead-letter queue](#retries-and-dead-letter-queue).
 
 Message: `{ "exportId": "<uuid>" }` (UTF-8 JSON), persistent (`deliveryMode` 2), `contentType: application/json`, `type: export.requested`, unique `messageId`. The message carries only the id; the worker reads the export from PostgreSQL.
 
@@ -307,11 +384,11 @@ A request **without** an `Idempotency-Key` that got `503` should not simply be r
 For each job the worker runs these steps:
 
 1. **Claim.** One statement, `UPDATE exports SET status = 'Processing', started_at = now(), attempts = attempts + 1 … WHERE id = $1 AND status = 'Pending' RETURNING …`. If it matches nothing, nothing changes (`attempts` included). An export that is already `Processing` (another delivery is handling it), `Completed` or `Expired` is skipped and the job acknowledged. A missing export, and one that is already `Failed`, get a dead letter first (see [Retries and dead-letter queue](#retries-and-dead-letter-queue)).
-2. **Stream** the customers that match the stored filters into a temporary file, `EXPORT_FILES_DIR/<exportId>.csv.<uuid>.tmp`. There is no size limit, and memory use does not depend on the number of rows (see [Streaming](#streaming-large-exports)).
-3. **Publish** the complete file by renaming it to `EXPORT_FILES_DIR/<exportId>.csv`, so a file under its final name is always complete.
+2. **Stream** the customers that match the stored filters into a storage upload: an S3 multipart upload of `exports/<exportId>.csv` (see [S3 storage](#s3-storage)), or with local storage a temporary file, `EXPORT_FILES_DIR/<exportId>.csv.<uuid>.tmp`. There is no size limit, and memory use does not depend on the number of rows (see [Streaming](#streaming-large-exports)).
+3. **Publish** the complete file: complete the multipart upload (the object exists only from then on), or rename the temporary file to `EXPORT_FILES_DIR/<exportId>.csv`. Either way a file under its final key is always complete.
 4. **Complete.** `Processing -> Completed` with `file_key = '<exportId>.csv'` (a key, not a path), `total_records` and `processed_records` (both equal to the number of rows in the file), `completed_at = now()` and `expires_at = now() + interval '24 hours'` (see [Expiration and cleanup](#expiration-and-cleanup)).
 
-**CSV format.** Columns `id,first_name,last_name,email,country,created_at` (ISO 8601, UTC, millisecond precision). There is one header row, also when the export is empty. The format is RFC 4180 (quotes where needed, also around a lone CR or LF, with doubled inner quotes and CRLF line endings), UTF-8 without a BOM. Values starting with `=`, `+`, `-`, `@`, tab or CR get a `'` prefix to protect against formula injection. The output is produced by `csv-stringify` and is byte-for-byte the same as the Phase 06 format.
+**CSV format.** Columns `id,first_name,last_name,email,country,created_at` (ISO 8601, UTC, millisecond precision). There is one header row, also when the export is empty. The format is RFC 4180 (quotes where needed, also around a lone CR or LF, with doubled inner quotes and CRLF line endings), UTF-8 without a BOM. Values starting with `=`, `+`, `-`, `@`, tab or CR get a `'` prefix to protect against formula injection. The output is produced by `csv-stringify`.
 
 ### Streaming large exports
 
@@ -329,22 +406,22 @@ Measured on 2 050 085 rows (2M in one country) with the default batch size: abou
 
 **Duplicates and concurrency.** RabbitMQ can deliver a job more than once. PostgreSQL state decides what happens, not the message id. The claim is a conditional update on one row, so concurrent deliveries of the same export are serialized by the row lock, in one worker or across several. Exactly one of them moves it to `Processing`, and the others match nothing and skip. The `Completed` and `Failed` updates also require `status = 'Processing'` and the `attempts` value of the claim, so they never overwrite another state.
 
-**Failures.** An error after the claim is classified (Phase 11). A transient error with attempts left moves the export `Processing -> Pending` and schedules a delayed retry. Any other error, and a transient error on the last attempt, moves it `Processing -> Failed`. `error_message` then holds a short message that is safe to show users, never a stack trace or database detail. The error itself is logged with the export id and a reason code. A file that was already written is deleted.
+**Failures.** An error after the claim is classified. A transient error with attempts left moves the export `Processing -> Pending` and schedules a delayed retry. Any other error, and a transient error on the last attempt, moves it `Processing -> Failed`. `error_message` then holds a short message that is safe to show users, never a stack trace or database detail. The error itself is logged with the export id and a reason code. A file that was already written is deleted.
 
-**Acknowledgement.** A message is acknowledged only after its outcome is durable: committed in PostgreSQL and, where the outcome needs a retry or dead-letter message, that message confirmed by the broker. If such a publish is not confirmed, the message is requeued instead (see [Retries and dead-letter queue](#retries-and-dead-letter-queue)). Since Phase 11 the worker drops no message: invalid messages go to the dead-letter queue.
+**Acknowledgement.** A message is acknowledged only after its outcome is durable: committed in PostgreSQL and, where the outcome needs a retry or dead-letter message, that message confirmed by the broker. If such a publish is not confirmed, the message is requeued instead (see [Retries and dead-letter queue](#retries-and-dead-letter-queue)). The worker drops no message: invalid messages go to the dead-letter queue.
 
 **Graceful shutdown** (SIGINT/SIGTERM) happens in this order:
 
 1. The worker stops consuming, so no new jobs arrive.
 2. It waits up to `RABBITMQ_SHUTDOWN_TIMEOUT_MS` for jobs in progress.
-3. It aborts jobs that are still running. They stop at the next step boundary. An interruption is a transient failure (Phase 11): the export goes back to `Pending`, a delayed retry is published and confirmed, and the job is acknowledged, with up to 10 more seconds for this. The interrupted run counts as an attempt; on the last attempt the export becomes `Failed`. A job whose CSV file is already complete is not interrupted: it is recorded as `Completed`.
+3. It aborts jobs that are still running. They stop at the next step boundary. An interruption is a transient failure: the export goes back to `Pending`, a delayed retry is published and confirmed, and the job is acknowledged, with up to 10 more seconds for this. The interrupted run counts as an attempt; on the last attempt the export becomes `Failed`. A job whose CSV file is already complete is not interrupted: it is recorded as `Completed`.
 4. It closes the consumer channels (after their acks), then the RabbitMQ connection, then PostgreSQL.
 
-**Known limitations (Phase 12).** An export whose worker crashed after the claim, or whose outcome could not be recorded, stays `Processing`; redelivered jobs for it are skipped. Nothing recovers these exports yet (stuck-export recovery is Phase 12). A file (or a `*.tmp` file, if the process is killed while streaming) can be left behind if the process stops before recording the outcome; the cleanup deletes it once the export is no longer `Processing` (see [Leftover files](#leftover-files)).
+**Known limitations.** An export whose worker crashed after the claim, or whose outcome could not be recorded, stays `Processing`; redelivered jobs for it are skipped. Nothing recovers these exports yet. A file (or a `*.tmp` file, if the process is killed while streaming) can be left behind if the process stops before recording the outcome; the cleanup deletes it once the export is no longer `Processing` (see [Leftover files](#leftover-files)).
 
 ## Retries and dead-letter queue
 
-Phase 11. PostgreSQL decides what happens to every delivery; RabbitMQ delays and delivers.
+PostgreSQL decides what happens to every delivery; RabbitMQ delays and delivers.
 
 ### Topology
 
@@ -386,19 +463,19 @@ With the defaults the retry queues are `exports.retry.5000ms` and `exports.retry
 
 Every delivery of `exports.jobs` ends in exactly one ack or requeue. A retry or dead letter is **published and confirmed before the original is acknowledged**:
 
-| Case                                                    | PostgreSQL                          | Published before the ack                                     |
-| ------------------------------------------------------- | ----------------------------------- | ------------------------------------------------------------ |
-| Completed                                               | `Processing -> Completed`           | –                                                            |
-| Already `Processing`, `Completed`, `Expired`            | unchanged                           | –                                                            |
-| Transient failure, attempts left                        | `Processing -> Pending`             | retry (delay of attempt `n`)                                 |
-| Transient failure on the last attempt                   | `Processing -> Failed`              | dead letter `attempts-exhausted`                             |
-| Permanent / unclassified failure                        | `Processing -> Failed`              | dead letter `permanent` / `unclassified`                     |
-| Already `Failed` (redelivery or duplicate)              | unchanged (no claim, no CSV)        | dead letter again, same key, `x-recovered: true`             |
-| Export does not exist                                   | –                                   | dead letter `missing`                                        |
-| Invalid message body                                    | –                                   | dead letter `malformed` (original bytes)                     |
-| Claim failed (PostgreSQL unavailable), retries left     | unchanged (`attempts` too)          | retry with `x-claim-retries` + 1                             |
-| Claim failed `EXPORT_MAX_ATTEMPTS − 1` times already    | unchanged: export stays **Pending** | dead letter `claim-unavailable`                              |
-| Outcome could not be recorded (export stays Processing) | unchanged                           | delayed copy (later: skipped while Processing, see Phase 12) |
+| Case                                                    | PostgreSQL                          | Published before the ack                         |
+| ------------------------------------------------------- | ----------------------------------- | ------------------------------------------------ |
+| Completed                                               | `Processing -> Completed`           | –                                                |
+| Already `Processing`, `Completed`, `Expired`            | unchanged                           | –                                                |
+| Transient failure, attempts left                        | `Processing -> Pending`             | retry (delay of attempt `n`)                     |
+| Transient failure on the last attempt                   | `Processing -> Failed`              | dead letter `attempts-exhausted`                 |
+| Permanent / unclassified failure                        | `Processing -> Failed`              | dead letter `permanent` / `unclassified`         |
+| Already `Failed` (redelivery or duplicate)              | unchanged (no claim, no CSV)        | dead letter again, same key, `x-recovered: true` |
+| Export does not exist                                   | –                                   | dead letter `missing`                            |
+| Invalid message body                                    | –                                   | dead letter `malformed` (original bytes)         |
+| Claim failed (PostgreSQL unavailable), retries left     | unchanged (`attempts` too)          | retry with `x-claim-retries` + 1                 |
+| Claim failed `EXPORT_MAX_ATTEMPTS − 1` times already    | unchanged: export stays **Pending** | dead letter `claim-unavailable`                  |
+| Outcome could not be recorded (export stays Processing) | unchanged                           | delayed copy (later: skipped while Processing)   |
 
 - **Publish not confirmed** (no connection, nack, unroutable, `RABBITMQ_PUBLISH_TIMEOUT_MS`): the original is **not** acknowledged. It is requeued (nack with requeue) or, if the channel is gone, redelivered by RabbitMQ.
   - After a failed retry publish the export is already `Pending`, so the redelivery claims it immediately. Each such round costs one attempt, so this stays bounded by `EXPORT_MAX_ATTEMPTS`.
@@ -449,14 +526,25 @@ No exactly-once processing is claimed. Without an outbox (O1) these windows rema
 - **Crash after `Processing -> Pending`, before the retry is confirmed.** The unacknowledged original is redelivered and claims the export at once, without the delay. The attempt still counts.
 - **Retry confirmed, ack lost** (crash or channel loss). The original and the retry both exist; whichever claims first wins and the other is skipped. If that run fails transiently again, the second message can claim early. The attempt limit holds; the delay may not.
 - **Dead letter confirmed, ack lost.** The redelivery publishes the dead letter again with the same `x-dlq-key`, which gives a duplicate, never a loss.
-- **Crash after the claim, during streaming, or before `Completed` / `Failed` / `Pending` is committed.** The export stays `Processing`, and redeliveries skip it. This is **not solved by Phase 11** (stuck-export recovery: Phase 12).
+- **Crash after the claim, during streaming, or before `Completed` / `Failed` / `Pending` is committed.** The export stays `Processing`, and redeliveries skip it. This is **not solved yet** (no stuck-export recovery).
 - **PostgreSQL unavailable for longer than the claim retries** (with the defaults 5 s + 10 s). Queued jobs go to the dead-letter queue as `claim-unavailable` and their exports stay `Pending` until an operator replays them.
 - **Two copies of the same dead letter published at the same moment** (prefetch > 1 and a duplicate delivery) share one `messageId`, so if the dead-letter route were missing, only one of the two publishes would see the broker's "unroutable" return. The topology is declared on every connect, so this needs a queue deleted at runtime as well.
-- **A message that never reaches `exports.jobs`** (the API's dual write, Phase 05) is outside this phase. The API's dispatch-retry task still covers undispatched exports.
+- **A message that never reaches `exports.jobs`** (the API's dual write) is not handled by the worker. The API's dispatch-retry task still covers undispatched exports.
 
 ## Expiration and cleanup
 
 A completed export can be downloaded for **24 hours after it was completed**. After that its file is deleted and its status becomes `Expired`.
+
+With S3 storage, four layers enforce this, each a backstop for the one before:
+
+| Layer                  | What it does                                                                                                        | When                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| API check              | `GET /download` answers `410` once `expires_at <= now()` (PostgreSQL clock); no new URL is signed.                  | From the exact moment of expiry              |
+| Presigned URL lifetime | A URL lives `S3_PRESIGNED_URL_TTL_SECONDS` (5 min) at most and never past `expires_at`; S3 then refuses it (`403`). | A URL issued just before expiry dies with it |
+| Cleanup task (worker)  | Deletes the object and marks the export `Expired`.                                                                  | Within `EXPORT_CLEANUP_INTERVAL_MS` (1 min)  |
+| Bucket lifecycle rule  | Deletes any `exports/` object 2 days after it was written, whatever the application did.                            | Backstop (S3 lifecycle works in whole days)  |
+
+Unfinished multipart uploads are aborted by the worker when an export fails or is interrupted; those of a crashed worker are removed by the lifecycle rule (AWS) or by MinIO itself after 24 hours. The application does not list them: that would need an extra permission (`s3:ListBucketMultipartUploads`) for something the storage already does.
 
 **Expiration time.** The worker's `Processing -> Completed` update sets `completed_at = now()` and `expires_at = now() + interval '24 hours'` in the same statement. Both come from the same PostgreSQL transaction timestamp, so they always differ by exactly 24 hours, counted from the commit of `Completed`, not from creation or the start of processing. That update only matches the processing run's own `Processing` state (status and `attempts`), so a repeated or late completion cannot change or extend an expiration, and `Failed` exports never get one. A check constraint (`CHK_exports_completed_expires_at`) makes sure every `Completed` export has an `expires_at`.
 
@@ -473,6 +561,8 @@ A completed export can be downloaded for **24 hours after it was completed**. Af
 | File already missing (`ENOENT`) or no `file_key`        | `Expired` (logged as a warning).                                                             |
 | Any other error (permissions, file locked by a program) | Stays `Completed`, file kept, error logged. The next run tries again (downloads stay `410`). |
 
+Failed deletions are classified like processing failures. A transient one (S3 throttling, a timeout or 5xx error, a busy file) is logged as a warning on each run. A permanent one (S3 `AccessDenied`, a 403, invalid credentials) will not go away by retrying, so it is logged **once per export as an error**, then at debug level; the run summary still counts it every run. Deletion is retried every run either way, so it succeeds as soon as the cause is fixed. S3 requests time out after 5 s without a connection or 30 s without any data, so a stalled storage cannot hold a cleanup transaction's row lock for long.
+
 **Repeating and recovery.** Every step can run again safely:
 
 - If the process stops after deleting a file but before the commit, the transaction rolls back and the export stays `Completed`. The next run finds the file missing and sets `Expired`.
@@ -487,7 +577,7 @@ A completed export can be downloaded for **24 hours after it was completed**. Af
 
 ### Leftover files
 
-At most every 15 minutes, a run also scans `EXPORT_FILES_DIR` (as a stream, never as a whole listing) for files an interrupted worker may have left behind. Only names this application creates are considered: `<exportId>.csv.<uuid>.tmp` and `<exportId>.csv`, with lower-case UUIDs. A file is deleted only when all of these are true:
+At most every 15 minutes, a run also scans the storage for files an interrupted worker may have left behind: `EXPORT_FILES_DIR` as a stream, or the bucket's `exports/` prefix page by page (`ListObjectsV2`, 1,000 keys a page; the age is the object's `LastModified`), never as a whole listing. S3 has no temporary objects, so there only `<exportId>.csv` objects of `Failed` and `Expired` exports are candidates. Only names this application creates are considered: `<exportId>.csv.<uuid>.tmp` and `<exportId>.csv`, with lower-case UUIDs. A file is deleted only when all of these are true:
 
 - It has not been modified for `EXPORT_ORPHAN_FILE_MIN_AGE_MS` (default 1 hour). An export that is being written updates its file with every batch.
 - Its export exists in this database. Files of unknown exports are left alone, in case the directory is shared.
@@ -496,7 +586,7 @@ At most every 15 minutes, a run also scans `EXPORT_FILES_DIR` (as a stream, neve
 
 Directories, other names and anything outside `EXPORT_FILES_DIR` are never deleted. Nothing is ever deleted recursively.
 
-**Known limitations.** A temporary file of an export stuck in `Processing` (a crashed worker) is kept until stuck-export recovery (Phase 12) moves it out of `Processing`. `GET /api/exports/:id` shows the stored status, so a `Completed` export past its `expires_at` is shown as `Completed` (with its past `expiresAt`) until the next cleanup run, which is at most about `EXPORT_CLEANUP_INTERVAL_MS` later. Its download is refused already.
+**Known limitations.** A temporary file of an export stuck in `Processing` (a crashed worker) is kept until stuck-export recovery moves it out of `Processing`. `GET /api/exports/:id` shows the stored status, so a `Completed` export past its `expires_at` is shown as `Completed` (with its past `expiresAt`) until the next cleanup run, which is at most about `EXPORT_CLEANUP_INTERVAL_MS` later. Its download is refused already.
 
 ## Export status and download
 
@@ -557,7 +647,15 @@ GET /api/exports/4433f732-68e1-4b49-8011-2a634937b2db/download
 X-User-Id: 6f1c2b9e-1111-4222-8333-444455556666
 ```
 
-`200 OK`, with the CSV file as the body (see [CSV format](#export-processing-worker)):
+With S3 storage: `302 Found` to a presigned GET URL of the object, valid for `S3_PRESIGNED_URL_TTL_SECONDS` (default 5 minutes) and never past `expires_at`. The storage serves the file and sets `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="export-<id>.csv"` and `Cache-Control: private, no-store`; the API never streams it:
+
+```http
+HTTP/1.1 302 Found
+Location: http://127.0.0.1:9000/csv-exports/exports/4433f732-68e1-4b49-8011-2a634937b2db.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=300&...
+Cache-Control: private, no-store
+```
+
+With local storage: `200 OK`, with the CSV file as the body (see [CSV format](#export-processing-worker)):
 
 ```http
 Content-Type: text/csv; charset=utf-8
@@ -568,13 +666,14 @@ X-Content-Type-Options: nosniff
 ```
 
 ```bash
-curl -fOJ -H 'X-User-Id: 6f1c2b9e-1111-4222-8333-444455556666' \
+# -L follows the redirect to the storage (S3); -OJ saves under the sent name.
+curl -fLOJ -H 'X-User-Id: 6f1c2b9e-1111-4222-8333-444455556666' \
   http://localhost:3000/api/exports/4433f732-68e1-4b49-8011-2a634937b2db/download
 ```
 
 | Export state                                                   | Response                                                                          |
 | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `Completed`, file present, `expires_at` in the future          | `200`, the file                                                                   |
+| `Completed`, file present, `expires_at` in the future          | `302` to a presigned URL (S3), or `200` with the file (local)                     |
 | `Pending` or `Processing`                                      | `409 Conflict` `"The export is not ready for download yet (status: Processing)."` |
 | `Failed`                                                       | `409 Conflict` `"The export failed and has no file to download."`                 |
 | `Expired`, or `Completed` with `expires_at` now or in the past | `410 Gone` `"The export has expired."` (also before the cleanup has run)          |
@@ -582,16 +681,17 @@ curl -fOJ -H 'X-User-Id: 6f1c2b9e-1111-4222-8333-444455556666' \
 
 How the file is served:
 
-- **Resolution.** The file is found by the export's stored `file_key` (`<uuid>.csv`, validated again before use) in `EXPORT_FILES_DIR`. Nothing from the request becomes part of a path: `:id` must be a UUID and is only used to look up the export row, together with the user id. Paths are never returned.
-- **Checks first.** Ownership, status, expiration and file existence are checked, and the file is opened, before anything is sent. Each of these failures is therefore a normal error response.
-- **Streaming.** The file is piped to the response with `stream.pipeline`, in 64 KiB chunks. It is never read into memory as a whole. When the client reads slowly, file reads pause (backpressure). `Content-Length` is the file size.
+- **Resolution.** The file is found by the export's stored `file_key` (`<uuid>.csv`, validated again before use): the object `exports/<file_key>` (S3) or the file in `EXPORT_FILES_DIR` (local). Nothing from the request becomes part of a path or object key: `:id` must be a UUID and is only used to look up the export row, together with the user id. Paths and object keys are never returned (except inside the signed URL of the user's own export).
+- **Checks first.** Ownership, status, expiration and file existence (S3: `HeadObject`; local: the file is opened) are checked before anything is sent. Each of these failures is therefore a normal error response.
+- **Presigned URL (S3).** Signed with the application's credentials for this one object and `GET` only; the bucket stays private. A URL obtained shortly before `expires_at` expires with the export.
+- **Streaming (local).** The file is piped to the response with `stream.pipeline`, in 64 KiB chunks. It is never read into memory as a whole. When the client reads slowly, file reads pause (backpressure). `Content-Length` is the file size.
 - **Disconnects and read errors.** If the client disconnects, or reading fails after the response has started, both streams are destroyed and the file is closed. The client sees a connection closed before `Content-Length` bytes arrived. The error is logged, and no second response is attempted.
 - **Expiration.** `expires_at > now()` is evaluated by PostgreSQL, the same clock the cleanup uses. An export past its `expires_at` is refused immediately and stays `Completed` until the next cleanup run marks it `Expired` (see [Expiration and cleanup](#expiration-and-cleanup)).
 - **No side effects.** A download never changes the export.
 
 ### Why there is no Redis
 
-Phase 10 added Redis as a cache of `GET /api/exports/:id` responses. The project audit removed it, because it saved nothing: the ownership check is a PostgreSQL primary-key lookup either way, so a cache hit cost two round trips (PostgreSQL + Redis) instead of the one it replaced, the worker had to invalidate entries on every state change and progress update, and statuses could be up to 30 s stale. Status is now one query that checks the id and the owner together and always returns the current state.
+An earlier version used Redis as a cache of `GET /api/exports/:id` responses. It was removed because it saved nothing: the ownership check is a PostgreSQL primary-key lookup either way, so a cache hit cost two round trips (PostgreSQL + Redis) instead of the one it replaced, the worker had to invalidate entries on every state change and progress update, and statuses could be up to 30 s stale. Status is now one query that checks the id and the owner together and always returns the current state.
 
 Coordination (claiming, dispatch, cleanup) has always used PostgreSQL row locks. If rate limits shared by several API instances are needed later, that is the point to reintroduce Redis, as a separate feature.
 
@@ -615,9 +715,10 @@ npm run test:e2e      # integration tests (builds first; needs PostgreSQL and Ra
 
 `npm run test:e2e` runs the tests in `test/` with the built-in Node.js test runner against the compiled build:
 
-- `core-flows.test.mjs` (Phases 03–08): filter normalization, validation and hash; CSV encoding (RFC 4180 quoting, header, formula injection); keyset pagination across equal and sub-millisecond timestamps and inclusive date bounds; idempotent creation (replay, 409, per-user keys, 20 concurrent requests, 503 then replay) with an in-memory publisher; and the HTTP layer (header and body validation, owner-only status and download, download headers). Database `EXPORT_CORE_TEST_DATABASE` (default `csv_export_core_test`).
-- `expiration-cleanup.test.mjs` (Phase 09): expiration, download and cleanup. Database `EXPORT_TEST_DATABASE` (default `csv_export_p09_test`).
-- `retry-dlq.test.mjs` (Phase 11): retry policy and configuration, failure classification, the retry and dead-letter topology on the real broker (exchanges, quorum queue arguments, bindings, idempotent declaration), measured retry delays (TTL), and a complete worker (RabbitMQ connection, consumer, processor) with injected failures. It covers:
+- `core-flows.test.mjs`: filter normalization, validation and hash; CSV encoding (RFC 4180 quoting, header, formula injection); keyset pagination across equal and sub-millisecond timestamps and inclusive date bounds; idempotent creation (replay, 409, per-user keys, 20 concurrent requests, 503 then replay) with an in-memory publisher; and the HTTP layer (header and body validation, owner-only status and download, download headers). Database `EXPORT_CORE_TEST_DATABASE` (default `csv_export_core_test`).
+- `expiration-cleanup.test.mjs`: expiration, download and cleanup. Database `EXPORT_TEST_DATABASE` (default `csv_export_p09_test`).
+- `s3-storage.test.mjs`: S3 storage against the MinIO bucket from `.env` (`S3_*`, the application user): an upload is invisible until completed; a 12 MiB multipart upload (5 MiB parts) arrives byte-identical; aborting a multipart upload leaves no object and no parts; a failing upload rejects `write()` instead of hanging and is classified permanent; presigned URL headers, lifetime (capped by `expires_at`) and public endpoint; delete, listing and the orphan age check; key validation; S3 error classification; settings validation; `StorageModule` with `STORAGE_DRIVER=s3`; and one export end to end (worker → S3 → presigned download → expiration cleanup). 24-hour lifecycle: a presigned URL stops working when its export expires; the API refuses before the cleanup runs; an interrupted cleanup is finished by the next run; leftover objects of `Failed`/`Expired` exports are swept and nothing else; a permanent delete failure keeps the export, is retried and logged once, a transient one is a warning; the bucket lifecycle rule. `MINIO_ROOT_*` is used only to inspect unfinished multipart uploads. Database `EXPORT_S3_TEST_DATABASE` (default `csv_export_p16_test`).
+- `retry-dlq.test.mjs`: retry policy and configuration, failure classification, the retry and dead-letter topology on the real broker (exchanges, quorum queue arguments, bindings, idempotent declaration), measured retry delays (TTL), and a complete worker (RabbitMQ connection, consumer, processor) with injected failures. It covers:
   - success; transient → retry → success; exhausted attempts; permanent and unclassified failures
   - malformed messages; unknown exports
   - PostgreSQL unavailable at the claim; an outcome that cannot be recorded
@@ -628,9 +729,9 @@ npm run test:e2e      # integration tests (builds first; needs PostgreSQL and Ra
 
   Database `EXPORT_RETRY_TEST_DATABASE` (default `csv_export_p11_test`).
 
-All suites use the PostgreSQL server from `.env` but their own database, which is dropped and created again with the migrations on every run, and dropped at the end (`EXPORT_TEST_KEEP_DATABASE=true` keeps it). The user needs permission to create databases. Export files go to a temporary directory. Only the Phase 11 suite uses RabbitMQ.
+All suites use the PostgreSQL server from `.env` but their own database, which is dropped and created again with the migrations on every run, and dropped at the end (`EXPORT_TEST_KEEP_DATABASE=true` keeps it). The user needs permission to create databases. Export files go to a temporary directory, except in the S3 suite (MinIO; every object it writes is deleted at the end). Only the retry suite uses RabbitMQ; only the S3 suite uses MinIO.
 
-The Phase 11 tests need the RabbitMQ server from Docker Compose, with its management plugin (`RABBITMQ_*` and `RABBITMQ_MANAGEMENT_PORT` from `.env`). They create their own virtual host, `RABBITMQ_TEST_VHOST` (default `p11_test`), through the management HTTP API. They refuse to run if it equals the application's `RABBITMQ_VHOST`, and delete it at the end. Retry delays are 300 ms and 600 ms. Run only this suite with `npm run build && node --test test/retry-dlq.test.mjs`.
+The retry tests need the RabbitMQ server from Docker Compose, with its management plugin (`RABBITMQ_*` and `RABBITMQ_MANAGEMENT_PORT` from `.env`). They create their own virtual host, `RABBITMQ_TEST_VHOST` (default `p11_test`), through the management HTTP API. They refuse to run if it equals the application's `RABBITMQ_VHOST`, and delete it at the end. Retry delays are 300 ms and 600 ms. Run only this suite with `npm run build && node --test test/retry-dlq.test.mjs`.
 
 ## Project structure
 
@@ -644,12 +745,13 @@ src/
 ├── database/
 │   ├── database.module.ts  # TypeORM connection (TypeOrmModule.forRootAsync)
 │   ├── typeorm.config.ts   # Shared TypeORM options (app + CLI), synchronize disabled
-│   ├── data-source.ts      # DataSource for the TypeORM CLI (migration and seed scripts)
-│   ├── migrations/         # Schema migrations (source of truth)
-│   └── seeds/              # Development seed scripts (seed-customers.ts)
+│   ├── data-source.ts      # DataSource for the TypeORM CLI (migration scripts)
+│   └── migrations/         # Schema migrations (source of truth)
 ├── infrastructure/
 │   ├── rabbitmq/           # RabbitMQ connection (recovery, confirms, consumers, shutdown) and topology
-│   └── storage/            # LocalExportFiles: export files in EXPORT_FILES_DIR (worker writes, API reads)
+│   └── storage/            # ExportStorage interface + EXPORT_STORAGE token, StorageModule (STORAGE_DRIVER),
+│                           # S3ExportStorage (s3: multipart uploads, presigned URLs),
+│                           # LocalExportFiles (local: EXPORT_FILES_DIR), shared file-key validation
 ├── modules/
 │   ├── customers/          # CustomersModule: entity, repository, service, filters
 │   └── exports/            # ExportsModule: POST /exports, GET /exports/:id(/download), DTOs, idempotency
@@ -660,4 +762,8 @@ src/
                             # retry policy, failure classifier, retry/dead-letter publisher,
                             # expiration cleanup task
 test/                       # Integration tests (node:test, run against dist/): npm run test:e2e
+infra/
+├── minio/                  # init.sh (bucket setup run by minio-init), lifecycle.json (MinIO)
+└── s3/                     # app-policy.json (least-privilege IAM), lifecycle.json and
+                            # bucket-policy.json (AWS); BUCKET_NAME is replaced at setup
 ```

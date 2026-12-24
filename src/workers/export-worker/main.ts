@@ -26,12 +26,17 @@ async function bootstrap(): Promise<void> {
   const { prefetch } = configService.getOrThrow<RabbitMqConfig>('rabbitmq');
   const { batchSize } =
     configService.getOrThrow<ExportWorkerConfig>('exportWorker');
-  const { dir: filesDir } =
-    configService.getOrThrow<ExportFilesConfig>('exportFiles');
+  const files = configService.getOrThrow<ExportFilesConfig>('exportFiles');
+  // Where files go; never credentials.
+  const storage =
+    files.s3 !== null
+      ? `S3 bucket ${files.s3.bucket}` +
+        (files.s3.endpoint === null ? '' : ` at ${files.s3.endpoint}`)
+      : `directory ${files.dir}`;
   const retry = configService.getOrThrow<ExportRetryConfig>('exportRetry');
   logger.log(
     `Export worker started: up to ${prefetch} export(s) at a time, ` +
-      `${batchSize} customers per query, files in ${filesDir}; ` +
+      `${batchSize} customers per query, files in ${storage}; ` +
       `up to ${retry.maxAttempts} attempt(s) per export, retry delay ` +
       `${retry.baseDelayMs} ms doubling up to ${retry.maxDelayMs} ms.`,
   );

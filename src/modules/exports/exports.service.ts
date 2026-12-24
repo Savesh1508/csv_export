@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   GoneException,
+  Inject,
   Injectable,
   InternalServerErrorException,
   Logger,
@@ -9,9 +10,10 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import {
-  type ExportFileReader,
-  LocalExportFiles,
-} from '../../infrastructure/storage/local-export-files.js';
+  EXPORT_STORAGE,
+  type ExportFileDownload,
+  type ExportStorage,
+} from '../../infrastructure/storage/export-storage.js';
 import { InvalidCustomerFiltersError } from '../customers/customer-filters.js';
 import type { CreateExportDto } from './dto/create-export.dto.js';
 import type { ExportCreatedResponseDto } from './dto/export-created-response.dto.js';
@@ -37,7 +39,7 @@ const FILE_UNAVAILABLE_MESSAGE = 'The export file is no longer available.';
 
 /** A completed export's file, ready to be streamed to the client. */
 export interface ExportDownload {
-  file: ExportFileReader;
+  file: ExportFileDownload;
   /** Safe download name (`export-<uuid>.csv`). */
   filename: string;
 }
@@ -76,7 +78,7 @@ export class ExportsService {
   constructor(
     private readonly exportsRepository: ExportsRepository,
     private readonly dispatchService: ExportDispatchService,
-    private readonly files: LocalExportFiles,
+    @Inject(EXPORT_STORAGE) private readonly files: ExportStorage,
   ) {}
 
   /**
@@ -130,17 +132,21 @@ export class ExportsService {
     if (!details.withinRetention) {
       throw new GoneException('The export has expired.');
     }
+    const filename = `export-${details.id}.csv`;
     const file =
-      details.fileKey === null
+      details.fileKey === null || details.expiresAt === null
         ? null
-        : await this.files.openForReading(details.fileKey);
+        : await this.files.openDownload(details.fileKey, {
+            filename,
+            validUntil: details.expiresAt,
+          });
     if (file === null) {
       this.logger.warn(
         `Export ${details.id} is Completed but its file is missing.`,
       );
       throw new GoneException(FILE_UNAVAILABLE_MESSAGE);
     }
-    return { file, filename: `export-${details.id}.csv` };
+    return { file, filename };
   }
 
   private async findOwnExport(

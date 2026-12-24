@@ -1,7 +1,7 @@
 import type { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
- * Phase 09: expiration of completed exports.
+ * Expiration of completed exports.
  *
  * 1. Backfill: Completed exports created before this phase have no
  *    `expires_at` (the worker did not set it). They get

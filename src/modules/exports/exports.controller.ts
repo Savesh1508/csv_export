@@ -56,11 +56,13 @@ export class ExportsController {
   }
 
   /**
-   * Streams the user's completed export as a CSV attachment.
+   * Delivers the user's completed export as a CSV attachment: streamed by
+   * the API, or (for a storage that serves files itself) a 302 redirect to
+   * a short-lived URL of the storage.
    *
    * All checks (ownership, status, expiration, file present) happen in
    * openDownload, before any byte is sent; failures there are ordinary
-   * error responses. After the headers are sent, the file is piped with
+   * error responses. After the headers are sent, a streamed file is piped with
    * stream.pipeline: backpressure from the client socket pauses file reads,
    * and a client disconnect or a read error destroys both streams (closing
    * the file). Such errors are only logged: a second response cannot be
@@ -77,6 +79,12 @@ export class ExportsController {
       userId,
       id,
     );
+    if (file.kind === 'redirect') {
+      response
+        .set({ 'Cache-Control': 'private, no-store' })
+        .redirect(HttpStatus.FOUND, file.url);
+      return;
+    }
     response.status(HttpStatus.OK).set({
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': `attachment; filename="${filename}"`,

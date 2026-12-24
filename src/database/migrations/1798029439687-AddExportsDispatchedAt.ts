@@ -1,11 +1,11 @@
 import type { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
- * Phase 05: records when an export's job was published to RabbitMQ.
+ * Records when an export's job was published to RabbitMQ.
  *
  * NULL means the job has not been confirmed by the broker yet; such Pending
  * exports are published again (see ExportDispatchService). Existing rows get
- * NULL: no export was published before this phase. Additive only; no
+ * NULL: no export was published before this column existed. Additive only; no
  * existing column, index or constraint changes.
  */
 export class AddExportsDispatchedAt1798029439687 implements MigrationInterface {

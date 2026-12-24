@@ -6,8 +6,7 @@ import type { CustomerRecord } from '../../modules/customers/customers.repositor
 /**
  * CSV format of an export: RFC 4180, comma-separated, CRLF line endings,
  * UTF-8 without BOM, one header row (also in an empty export). Produced by
- * csv-stringify; the output is byte-for-byte the same as the Phase 06
- * format.
+ * csv-stringify.
  */
 export const CSV_COLUMNS = [
   'id',

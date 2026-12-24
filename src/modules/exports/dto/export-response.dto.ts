@@ -20,6 +20,6 @@ export interface ExportResponseDto {
   errorMessage: string | null;
   createdAt: string;
   completedAt: string | null;
-  /** When the file stops being downloadable; null until set (Phase 09). */
+  /** When the file stops being downloadable; null until set. */
   expiresAt: string | null;
 }

@@ -37,17 +37,47 @@ export interface ExportDispatchConfig {
   retryIntervalMs: number;
 }
 
-/**
- * Local storage of generated CSV files; used by the worker (writes) and the
- * API (downloads), which must therefore use the same EXPORT_FILES_DIR.
- */
-export interface ExportFilesConfig {
-  /** Absolute directory where generated CSV files are stored. */
-  dir: string;
+/** Implementations of ExportStorage that STORAGE_DRIVER can select. */
+export type StorageDriver = 'local' | 's3';
+
+/** `s3` driver: bucket, connection and upload settings. */
+export interface S3StorageConfig {
+  bucket: string;
+  region: string;
+  /** Custom endpoint (MinIO); null: AWS S3. */
+  endpoint: string | null;
+  /**
+   * Endpoint written into presigned download URLs, for clients that reach
+   * the storage under another address; null: the same as `endpoint`.
+   */
+  publicEndpoint: string | null;
+  /** true: bucket in the path (MinIO); false: virtual-hosted (AWS). */
+  forcePathStyle: boolean;
+  /** Static credentials; null: the default AWS credential chain. */
+  credentials: { accessKeyId: string; secretAccessKey: string } | null;
+  /** Upper bound of a presigned download URL's lifetime. */
+  presignedUrlTtlSeconds: number;
+  /** Multipart upload part size (S3 minimum: 5 MiB). */
+  uploadPartSizeBytes: number;
+  /** Parts uploaded at once; memory per upload is about partSize * this. */
+  uploadQueueSize: number;
 }
 
 /**
- * Expiration cleanup (Phase 09); loaded only by the worker process, which is
+ * Storage of generated CSV files; used by the worker (writes, cleanup) and
+ * the API (downloads), which must therefore use the same settings.
+ */
+export interface ExportFilesConfig {
+  /** Implementation of ExportStorage (STORAGE_DRIVER). */
+  driver: StorageDriver;
+  /** `local` driver: absolute directory where the CSV files are stored. */
+  dir: string;
+  /** `s3` driver settings; null for other drivers (not loaded). */
+  s3: S3StorageConfig | null;
+}
+
+/**
+ * Expiration cleanup; loaded only by the worker process, which is
  * the only process that runs it.
  */
 export interface ExportCleanupConfig {
@@ -71,7 +101,7 @@ export interface ExportWorkerConfig {
 }
 
 /**
- * Retry policy of export jobs (Phase 11); loaded only by the worker process.
+ * Retry policy of export jobs; loaded only by the worker process.
  * The delay before retry n (n = 1, 2, ...) is
  * `min(baseDelayMs * 2^(n - 1), maxDelayMs)`; no jitter.
  */
@@ -111,6 +141,14 @@ const DEFAULT_RABBITMQ_SHUTDOWN_TIMEOUT_MS = 10_000;
 const DEFAULT_EXPORT_DISPATCH_RETRY_INTERVAL_MS = 30_000;
 // Relative to the working directory of the process.
 const DEFAULT_EXPORT_FILES_DIR = 'storage/exports';
+const STORAGE_DRIVERS: readonly StorageDriver[] = ['local', 's3'];
+const DEFAULT_S3_REGION = 'us-east-1';
+// Short-lived: a download URL is used right away by the client.
+const DEFAULT_S3_PRESIGNED_URL_TTL_SECONDS = 300;
+// 16 MiB parts x 10,000 parts (the S3 limit) = objects up to ~160 GiB.
+const DEFAULT_S3_UPLOAD_PART_SIZE_MB = 16;
+const DEFAULT_S3_UPLOAD_QUEUE_SIZE = 4;
+const DEFAULT_STORAGE_DRIVER: StorageDriver = 'local';
 // Rows per keyset query: large enough to keep the number of round trips low,
 // small enough that a batch (and the CSV text built from it) stays small.
 const DEFAULT_EXPORT_BATCH_SIZE = 1_000;
@@ -123,7 +161,7 @@ const DEFAULT_EXPORT_CLEANUP_BATCH_SIZE = 100;
 // An active export writes its temporary file at least once per batch; an
 // hour without a write means its process is gone.
 const DEFAULT_EXPORT_ORPHAN_FILE_MIN_AGE_MS = 3_600_000;
-// Phase 11 retry policy: 3 attempts, retries after 5 s and 10 s.
+// Default retry policy: 3 attempts, retries after 5 s and 10 s.
 const DEFAULT_EXPORT_MAX_ATTEMPTS = 3;
 // Each distinct delay is one retry queue: the cap keeps their number small.
 const MAX_EXPORT_MAX_ATTEMPTS = 10;
@@ -260,9 +298,96 @@ export function loadExportDispatchConfig(): ExportDispatchConfig {
   };
 }
 
-export function loadExportFilesConfig(): ExportFilesConfig {
+function parseStorageDriver(value: string | undefined): StorageDriver {
+  if (value === undefined || value === '') {
+    return DEFAULT_STORAGE_DRIVER;
+  }
+  if (!STORAGE_DRIVERS.includes(value as StorageDriver)) {
+    throw new Error(
+      `Invalid STORAGE_DRIVER "${value}". Expected one of: ${STORAGE_DRIVERS.join(', ')}.`,
+    );
+  }
+  return value as StorageDriver;
+}
+
+function parseUrlValue(name: string, value: string | undefined): string | null {
+  if (value === undefined || value === '') {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`Invalid ${name} "${value}". Expected an http(s) URL.`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`Invalid ${name} "${value}". Expected an http(s) URL.`);
+  }
+  return value;
+}
+
+export function loadS3StorageConfig(): S3StorageConfig {
+  const accessKeyId = process.env.S3_ACCESS_KEY_ID || null;
+  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY || null;
+  if ((accessKeyId === null) !== (secretAccessKey === null)) {
+    throw new Error(
+      'Set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, or neither ' +
+        '(the default AWS credential chain is used then).',
+    );
+  }
+  const endpoint = parseUrlValue('S3_ENDPOINT', process.env.S3_ENDPOINT);
   return {
+    bucket: requireValue('S3_BUCKET', process.env.S3_BUCKET),
+    region: process.env.S3_REGION || DEFAULT_S3_REGION,
+    endpoint,
+    publicEndpoint: parseUrlValue(
+      'S3_PUBLIC_ENDPOINT',
+      process.env.S3_PUBLIC_ENDPOINT,
+    ),
+    forcePathStyle: parseBooleanValue(
+      'S3_FORCE_PATH_STYLE',
+      process.env.S3_FORCE_PATH_STYLE,
+      // A custom endpoint is usually MinIO-like (bucket in the path).
+      endpoint !== null,
+    ),
+    credentials:
+      accessKeyId !== null && secretAccessKey !== null
+        ? { accessKeyId, secretAccessKey }
+        : null,
+    presignedUrlTtlSeconds: parseIntegerValue(
+      'S3_PRESIGNED_URL_TTL_SECONDS',
+      process.env.S3_PRESIGNED_URL_TTL_SECONDS,
+      DEFAULT_S3_PRESIGNED_URL_TTL_SECONDS,
+      1,
+      3_600,
+    ),
+    uploadPartSizeBytes:
+      parseIntegerValue(
+        'S3_UPLOAD_PART_SIZE_MB',
+        process.env.S3_UPLOAD_PART_SIZE_MB,
+        DEFAULT_S3_UPLOAD_PART_SIZE_MB,
+        5,
+        512,
+      ) *
+      1024 *
+      1024,
+    uploadQueueSize: parseIntegerValue(
+      'S3_UPLOAD_QUEUE_SIZE',
+      process.env.S3_UPLOAD_QUEUE_SIZE,
+      DEFAULT_S3_UPLOAD_QUEUE_SIZE,
+      1,
+      16,
+    ),
+  };
+}
+
+export function loadExportFilesConfig(): ExportFilesConfig {
+  const driver = parseStorageDriver(process.env.STORAGE_DRIVER);
+  return {
+    driver,
     dir: resolve(process.env.EXPORT_FILES_DIR || DEFAULT_EXPORT_FILES_DIR),
+    // Only the selected driver's settings are required.
+    s3: driver === 's3' ? loadS3StorageConfig() : null,
   };
 }
 
