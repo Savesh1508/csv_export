@@ -1,0 +1,101 @@
+.env.example
+  s_25f470719aedf9::t_a30bfb0d42807a 28-64,68-76
+.gitignore
+  s_7ef50813ee37f5::t_57221aef9fd957 23
+ASYNC_EXPORT_OVERVIEW.md
+  s_2e6c151da51582::t_86cd3b5b2b27e8 1-456
+README.md
+  s_25f470719aedf9::t_694d69457170ae 5,22,24,79,81,83-87,110,114-145,153,155-160,165,173-232,358,387-388,391,409,411,417,420,424,466-478,529,532,538-548,564-565,580,589,650-658,669-670,676,684-687,694,718-721,732,734,748-749,752-754,765-768
+docker-compose.yml
+  s_25f470719aedf9::t_14476c6092ad71 3,56-117,121
+infra/minio/init.sh
+  s_25f470719aedf9::t_5180cf6825e0a0 1-56
+infra/minio/lifecycle.json
+  s_7ef50813ee37f5::t_c31792866d1d76 1-10
+infra/s3/app-policy.json
+  s_7ef50813ee37f5::t_23963113df7b84 1-23
+package-lock.json
+  s_7ef50813ee37f5::t_321c80c9289594 12-14,143-486,1608-1688,2217-2236,2261-2266,2280-2289,3027-3035,4461-4474,4534-4553,4802-4811,4820-4828,5182-5187
+package.json
+  s_25f470719aedf9::t_86e19174646217 31,34-36
+src/app.module.ts
+  s_25f470719aedf9::t_d20146f51f23a2 7-10
+src/config/configuration.ts
+  s_25f470719aedf9::t_db5673d5148815 40-65,67-68,71-73,75-76,80,104,144-151,164,301-383,385,387,389-390
+src/database/migrations/1798029439687-AddExportsDispatchedAt.ts
+  s_25f470719aedf9::t_6f03808919d94a 4,8
+src/database/migrations/1798045000000-AddExportsExpiration.ts
+  s_25f470719aedf9::t_bf94dc95bbd78c 4
+src/infrastructure/rabbitmq/rabbitmq.topology.ts
+  s_25f470719aedf9::t_5dc79b55790ddd 12,25
+src/infrastructure/storage/export-file-keys.ts
+  s_7ef50813ee37f5::t_ddf88234f44f38 1-37
+src/infrastructure/storage/export-storage.ts
+  s_25f470719aedf9::t_d32a50e73d3a51 1,4-6,8-10,12-17,19-26,28-32,34-38,40-48,50-51,53-61,63-68,70-71,73-78,80-87,90-101,103-104,106-113
+src/infrastructure/storage/local-export-files.ts
+  s_25f470719aedf9::t_e2f64fc169e0fd 1,3-4,6-8,10,13-33,36-37,40-68,71-77,79-90,93-96,99-103,106-121,124-134,136,138-147,149-154,156-163,165,167-184,186,188,190-197,199-204,206-214,216,218-232,234-247,249,251-254,256-262
+src/infrastructure/storage/s3-export-storage.ts
+  s_7ef50813ee37f5::t_2767724c836ed7 1-2,4-53,56-57,60-116,119-126,129-134,137-147,149-151,153-154,156-183,185-201,203-206,208,210-217,219,221-232,234-235,237-241,243-252,254-255,257-264,266-267,269-270,272-281,283-290,294-307,309-325,327-328,330-333,335-340,342-343
+src/infrastructure/storage/storage.module.ts
+  s_7ef50813ee37f5::t_a1067889c05070 1-36
+src/modules/exports/dto/export-response.dto.ts
+  s_25f470719aedf9::t_d977825e42a945 23
+src/modules/exports/exports.controller.ts
+  s_7ef50813ee37f5::t_1ee6a31e1ca7cf 59-61,65,82-87
+src/modules/exports/exports.module.ts
+  s_7ef50813ee37f5::t_7c31a16152be06 4,17,23
+src/modules/exports/exports.repository.ts
+  s_25f470719aedf9::t_c5bb531f517458 124-126,128,436,570,626
+src/modules/exports/exports.service.ts
+  s_7ef50813ee37f5::t_a870593e85b352 5,13-16,42,81,135,137,139-142,149
+src/workers/export-worker/csv-file-writer.ts
+  s_7ef50813ee37f5::t_6d91686162dd5d 2,10-11,13-16,18-20,26,32,49
+src/workers/export-worker/export-cleanup.task.ts
+  s_25f470719aedf9::t_343a28e76b37f7 3,11-12,14,21,38-39,48-53,99,133-137,142,240-242,244-247,253-290,382-387,389-392
+src/workers/export-worker/export-csv.ts
+  s_25f470719aedf9::t_2e9e402873eca1 9
+src/workers/export-worker/export-failure.classifier.ts
+  s_25f470719aedf9::t_e7e4e2b5130a8a 7-10,22-23,114-179,221-231,283-294
+src/workers/export-worker/export-job-retry.publisher.ts
+  s_25f470719aedf9::t_1218ead18d1943 170
+src/workers/export-worker/export-job.consumer.ts
+  s_25f470719aedf9::t_139e45615de5bc 36,193
+src/workers/export-worker/export-processor.service.ts
+  s_25f470719aedf9::t_3aefe78abc965c 3,10-18,35,38-39,175-176,179-180,182-183,187,192,199-200,221,297-301,308,310,312,325-327,330-331,333-334,369-373,375,378,381,490
+src/workers/export-worker/export-worker.module.ts
+  s_25f470719aedf9::t_f207e48cd1a260 16,26,40
+src/workers/export-worker/main.ts
+  s_7ef50813ee37f5::t_52979c7de561da 29-35,39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c48cb425f639067c30a0587c2ef018ce0c24df57",
+  "prompts": {},
+  "sessions": {
+    "s_25f470719aedf9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9896f023-c263-416f-befe-f3b5c27f35d3",
+        "model": "unknown"
+      },
+      "human_author": "Savesh1508 <savlatxon20042005@gmail.com>"
+    },
+    "s_2e6c151da51582": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3394b6be-877b-4e48-95fb-88f038fb59ce",
+        "model": "unknown"
+      },
+      "human_author": "Savesh1508 <savlatxon20042005@gmail.com>"
+    },
+    "s_7ef50813ee37f5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1fe05672-4c3b-4d05-84c4-2df7a022a9e8",
+        "model": "unknown"
+      },
+      "human_author": "Savesh1508 <savlatxon20042005@gmail.com>"
+    }
+  }
+}
