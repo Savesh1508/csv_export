@@ -161,12 +161,13 @@ const DEFAULT_EXPORT_CLEANUP_BATCH_SIZE = 100;
 // An active export writes its temporary file at least once per batch; an
 // hour without a write means its process is gone.
 const DEFAULT_EXPORT_ORPHAN_FILE_MIN_AGE_MS = 3_600_000;
-// Default retry policy: 3 attempts, retries after 5 s and 10 s.
-const DEFAULT_EXPORT_MAX_ATTEMPTS = 3;
+// Default retry policy: 6 attempts (5 retries), retries after 5, 10, 20, 40
+// and 80 s.
+const DEFAULT_EXPORT_MAX_ATTEMPTS = 6;
 // Each distinct delay is one retry queue: the cap keeps their number small.
 const MAX_EXPORT_MAX_ATTEMPTS = 10;
 const DEFAULT_EXPORT_RETRY_BASE_DELAY_MS = 5_000;
-const DEFAULT_EXPORT_RETRY_MAX_DELAY_MS = 60_000;
+const DEFAULT_EXPORT_RETRY_MAX_DELAY_MS = 80_000;
 const MIN_EXPORT_RETRY_DELAY_MS = 100;
 const MAX_EXPORT_RETRY_DELAY_MS = 3_600_000;
 

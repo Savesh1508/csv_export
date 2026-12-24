@@ -99,9 +99,9 @@ Retries and dead letters (worker only, see [Retries and dead-letter queue](#retr
 
 | Variable                     | Default | Description                                                                                                    |
 | ---------------------------- | ------- | -------------------------------------------------------------------------------------------------------------- |
-| `EXPORT_MAX_ATTEMPTS`        | `3`     | Processing attempts per export, the first one included (`1`–`10`; `1` = no retry). Also the claim-retry limit. |
+| `EXPORT_MAX_ATTEMPTS`        | `6`     | Processing attempts per export, the first one included (`1`–`10`; `1` = no retry). Also the claim-retry limit. |
 | `EXPORT_RETRY_BASE_DELAY_MS` | `5000`  | Delay before the first retry (`100`–`3600000`); doubles with every further retry.                              |
-| `EXPORT_RETRY_MAX_DELAY_MS`  | `60000` | Upper bound of every retry delay (`100`–`3600000`); must not be smaller than `EXPORT_RETRY_BASE_DELAY_MS`.     |
+| `EXPORT_RETRY_MAX_DELAY_MS`  | `80000` | Upper bound of every retry delay (`100`–`3600000`); must not be smaller than `EXPORT_RETRY_BASE_DELAY_MS`.     |
 
 The worker refuses to start if a value is invalid.
 
@@ -444,7 +444,7 @@ With the defaults the retry queues are `exports.retry.5000ms` and `exports.retry
 
 ### Retry policy
 
-- **Backoff.** Retry `n` (after attempt `n`) waits `min(EXPORT_RETRY_BASE_DELAY_MS × 2^(n−1), EXPORT_RETRY_MAX_DELAY_MS)`, without jitter. With the defaults the waits are 5 s and 10 s.
+- **Backoff.** Retry `n` (after attempt `n`) waits `min(EXPORT_RETRY_BASE_DELAY_MS × 2^(n−1), EXPORT_RETRY_MAX_DELAY_MS)`, without jitter. With the defaults (6 attempts = 5 retries) the waits are 5 s, 10 s, 20 s, 40 s and 80 s.
 - **Attempts.** At most `EXPORT_MAX_ATTEMPTS` processing attempts per export. An attempt is a successful claim (`Pending -> Processing`, `attempts = attempts + 1`). `exports.attempts` is the only attempt counter, and every retry decision uses it. RabbitMQ's `redelivered` flag and `x-death` header are logged, never counted. A delivery that does not claim the export (already `Processing`, `Completed`, `Failed`, `Expired`, missing) never changes `attempts`.
 - **Classification**, conservative and explicit (`export-failure.classifier.ts`):
   - **transient** (retried while attempts are left):
