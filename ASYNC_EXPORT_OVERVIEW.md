@@ -150,7 +150,7 @@ curl -fLOJ -H 'X-User-Id: 6f1c2b9e-1111-4222-8333-444455556666' \
 | `exports.retry` | `retry.<delay>ms` | `exports.retry.<delay>ms` (quorum, `x-message-ttl=<delay>`) | отложенный ретрай. Консьюмеров нет: по истечении TTL сообщение dead-letter'ится обратно в `exports` / `export.requested` |
 | `exports.dlx` | `export.dead` | `exports.dead` (classic, без TTL) | «мёртвые» задачи. Лежат до ручного разбора |
 
-Ретрай-очереди объявляет только воркер (`ExportJobRetryPublisher.onModuleInit`). При настройках по умолчанию (`EXPORT_MAX_ATTEMPTS=3`, base 5000, max 60000) это `exports.retry.5000ms` и `exports.retry.10000ms`.
+Ретрай-очереди объявляет только воркер (`ExportJobRetryPublisher.onModuleInit`). При настройках по умолчанию (`EXPORT_MAX_ATTEMPTS=6`, base 5000, max 80000) это `exports.retry.5000ms`, `exports.retry.10000ms`, `exports.retry.20000ms`, `exports.retry.40000ms` и `exports.retry.80000ms`.
 
 ### Соединение
 
