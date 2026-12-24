@@ -1,0 +1,25 @@
+.env.example
+  s_9c07f642fda0df::t_0872c81d12eb5a 91,95
+ASYNC_EXPORT_OVERVIEW.md
+  s_9c07f642fda0df::t_d03f9c77a79780 153
+README.md
+  s_9c07f642fda0df::t_e99b28e027ee81 102,104,447
+src/config/configuration.ts
+  s_9c07f642fda0df::t_510947a0502c3e 164-166,170
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "600e80c8baff021ae54e6969a765520e837c8069",
+  "prompts": {},
+  "sessions": {
+    "s_9c07f642fda0df": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac52373e-4c2b-4611-855c-068163b2ba0b",
+        "model": "unknown"
+      },
+      "human_author": "Savesh1508 <savlatxon20042005@gmail.com>"
+    }
+  }
+}
